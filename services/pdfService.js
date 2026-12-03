@@ -1,10 +1,63 @@
-import fs from 'fs';
+import fs from 'node:fs';
 import pdfParse from 'pdf-parse';
 
 /**
- * Extracts clean plain text from a PDF file or Buffer
- * @param {string|Buffer} source - File path string or Buffer of the PDF
- * @returns {Promise<{ text: string, numPages: number, info: any }>}
+ * Normalizes common PDF ligature & spacing artifacts (e.g. "Speci fi c" -> "Specific",
+ * "fl uctuant" -> "fluctuant", "de fi ciency" -> "deficiency") without altering clinical meaning.
+ */
+export function normalizePdfArtifacts(text = '') {
+  if (!text || typeof text !== 'string') return '';
+  return text
+    .replace(/\uFB00/g, 'ff')
+    .replace(/\uFB01/g, 'fi')
+    .replace(/\uFB02/g, 'fl')
+    .replace(/\uFB03/g, 'ffi')
+    .replace(/\uFB04/g, 'ffl')
+    // Join split internal ligatures only for common bound prefixes (avoids merging "with fi rst" or "red fl ags")
+    .replace(/\b(speci|de|re|in|noti|identi|modi|veri|classi|signi|uni|con|dif|suf|ef|af|pro|per|super|anti|hyper|hypo|trans|sub|pre|post)\s+(fi|fl|ffi|ffl)\s+([a-z]{1,})\b/gi, '$1$2$3')
+    // Join split word-initial ligatures: "fi rst", "fl uctuant", "fl uid", "fl ags"
+    .replace(/\b(fi|fl|ffi|ffl)\s+([a-z]{2,})\b/g, '$1$2');
+}
+
+/**
+ * Reconstructs lines from pdf.js textContent items using Y/X coordinates
+ * so table rows, headings, and numbered entries keep their line boundaries.
+ */
+function reconstructPageLines(items = []) {
+  if (!Array.isArray(items) || items.length === 0) return '';
+
+  const lines = [];
+  let currentLine = [];
+  let currentY = null;
+
+  for (const item of items) {
+    const str = item?.str ?? '';
+    if (!str) continue;
+    const y = Array.isArray(item.transform) ? item.transform[5] : null;
+    const x = Array.isArray(item.transform) ? item.transform[4] : 0;
+
+    if (currentY !== null && y !== null && Math.abs(y - currentY) > 2.5) {
+      if (currentLine.length > 0) {
+        currentLine.sort((a, b) => a.x - b.x);
+        lines.push(currentLine.map((t) => t.str).join(' ').replace(/[ \t]+/g, ' ').trim());
+        currentLine = [];
+      }
+    }
+    currentY = y ?? currentY;
+    currentLine.push({ x, str });
+  }
+
+  if (currentLine.length > 0) {
+    currentLine.sort((a, b) => a.x - b.x);
+    lines.push(currentLine.map((t) => t.str).join(' ').replace(/[ \t]+/g, ' ').trim());
+  }
+
+  return normalizePdfArtifacts(lines.filter(Boolean).join('\n'));
+}
+
+/**
+ * Extracts page-by-page text from a PDF file or Buffer using pdf-parse's pagerender hook.
+ * Preserves [Page N] boundaries and line breaks without inventing page numbers.
  */
 export async function extractTextFromPDF(source) {
   try {
@@ -17,18 +70,33 @@ export async function extractTextFromPDF(source) {
       throw new Error('Invalid source provided for PDF extraction.');
     }
 
-    const data = await pdfParse(dataBuffer);
+    const pages = [];
+    const options = {
+      pagerender: async (pageData) => {
+        const textContent = await pageData.getTextContent();
+        const pageText = reconstructPageLines(textContent.items || []);
+        const pageNum = pages.length + 1;
+        pages.push({ pageNumber: pageNum, text: pageText });
+        return `\n[Page ${pageNum}]\n${pageText}\n`;
+      },
+    };
 
-    // Normalize whitespace and remove repeated blank lines
-    const cleanedText = (data.text || '')
+    const data = await pdfParse(dataBuffer, options);
+    const cleanedText = normalizePdfArtifacts(data.text || '')
       .replace(/\r\n/g, '\n')
       .replace(/\t/g, ' ')
       .replace(/\n{3,}/g, '\n\n')
       .trim();
 
+    const nonEmptyPages = pages.filter((p) => p.text.length > 0);
+    const numPages = data.numpages || pages.length || 1;
+    const isScannedLikely = numPages > 0 && nonEmptyPages.length === 0;
+
     return {
       text: cleanedText,
-      numPages: data.numpages || 1,
+      pages,
+      numPages,
+      isScannedLikely,
       info: data.info || {},
     };
   } catch (error) {
@@ -38,27 +106,157 @@ export async function extractTextFromPDF(source) {
 }
 
 /**
- * Splits text into manageable chunks with overlap for retrieval
- * @param {string} text - The full extracted text
- * @param {number} chunkSize - Number of characters per chunk
- * @param {number} overlap - Overlapping character count
- * @returns {Array<string>}
+ * Optional OCR interface for scanned PDFs.
+ * Requires explicit OCR_API_URL (+ optional OCR_API_KEY); fails explicitly when unconfigured.
  */
-export function chunkText(text, chunkSize = 1500, overlap = 200) {
+export async function extractTextWithOcrIfNeeded(filePath, pdfResult) {
+  if (!pdfResult?.isScannedLikely) {
+    return { usedOcr: false, ...pdfResult };
+  }
+
+  const ocrUrl = process.env.OCR_API_URL && process.env.OCR_API_URL.trim();
+  if (!ocrUrl) {
+    return {
+      usedOcr: false,
+      ocrError: 'Scanned PDF detected (no selectable text), and no OCR provider (OCR_API_URL) is configured.',
+      ...pdfResult,
+    };
+  }
+
+  try {
+    const fileBuffer = fs.readFileSync(filePath);
+    const headers = { 'Content-Type': 'application/pdf' };
+    if (process.env.OCR_API_KEY) {
+      headers.Authorization = `Bearer ${process.env.OCR_API_KEY.trim()}`;
+    }
+    const res = await fetch(ocrUrl, { method: 'POST', headers, body: fileBuffer });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.text) {
+      throw new Error(data?.error || `OCR provider returned HTTP ${res.status}`);
+    }
+    return {
+      usedOcr: true,
+      text: normalizePdfArtifacts(String(data.text).trim()),
+      pages: Array.isArray(data.pages)
+        ? data.pages.map((p) => ({
+          pageNumber: p.pageNumber,
+          text: normalizePdfArtifacts(String(p.text || '')),
+        }))
+        : [],
+      numPages: pdfResult.numPages,
+      isScannedLikely: false,
+      info: pdfResult.info,
+    };
+  } catch (err) {
+    return {
+      usedOcr: false,
+      ocrError: `OCR extraction failed: ${err.message}`,
+      ...pdfResult,
+    };
+  }
+}
+
+/**
+ * Splits unstructured text into overlapping chunks with configurable size & overlap.
+ */
+export function chunkText(
+  text,
+  chunkSize = Number(process.env.RAG_CHUNK_SIZE) || 1500,
+  overlap = Number(process.env.RAG_CHUNK_OVERLAP) || 200
+) {
   if (!text || typeof text !== 'string') return [];
+  const safeSize = Math.max(200, Math.min(chunkSize, 16000));
+  const safeOverlap = Math.max(0, Math.min(overlap, Math.floor(safeSize / 2)));
   const chunks = [];
   let startIndex = 0;
 
   while (startIndex < text.length) {
-    let endIndex = startIndex + chunkSize;
-    if (endIndex > text.length) endIndex = text.length;
+    let endIndex = Math.min(startIndex + safeSize, text.length);
+    if (endIndex < text.length) {
+      // Prefer breaking on newline or whitespace near the end of the window
+      const nlBreak = text.lastIndexOf('\n', endIndex);
+      const spBreak = text.lastIndexOf(' ', endIndex);
+      const breakAt = nlBreak > startIndex + safeSize * 0.6
+        ? nlBreak
+        : (spBreak > startIndex + safeSize * 0.6 ? spBreak : endIndex);
+      endIndex = breakAt;
+    }
 
     const chunk = text.slice(startIndex, endIndex).trim();
     if (chunk) chunks.push(chunk);
 
     if (endIndex >= text.length) break;
-    startIndex += (chunkSize - overlap);
+    startIndex = Math.max(startIndex + 1, endIndex - safeOverlap);
   }
 
   return chunks;
+}
+
+/**
+ * Splits text into page-aware chunks so every unstructured chunk retains accurate page_start/page_end.
+ */
+export function chunkTextWithPages(pages = [], fallbackText = '', options = {}) {
+  const chunkSize = options.chunkSize || Number(process.env.RAG_CHUNK_SIZE) || 1500;
+  const overlap = options.overlap ?? (Number(process.env.RAG_CHUNK_OVERLAP) || 200);
+
+  if (Array.isArray(pages) && pages.length > 0) {
+    const out = [];
+    for (const p of pages) {
+      const pNum = Number.isInteger(p?.pageNumber) ? p.pageNumber : null;
+      const pText = normalizePdfArtifacts(String(p?.text || '')).trim();
+      if (!pText) continue;
+      const slices = chunkText(pText, chunkSize, overlap);
+      for (const content of slices) {
+        out.push({
+          content,
+          pageStart: pNum,
+          pageEnd: pNum,
+        });
+      }
+    }
+    if (out.length > 0) return out;
+  }
+
+  // Fallback: split by embedded [Page N] markers if present
+  const text = normalizePdfArtifacts(String(fallbackText || '')).trim();
+  if (!text) return [];
+
+  const pageSections = [];
+  const markerRegex = /\[Page\s+(\d+)\]/gi;
+  let match;
+  let lastIdx = 0;
+  let currentPage = null;
+
+  while ((match = markerRegex.exec(text)) !== null) {
+    const segment = text.slice(lastIdx, match.index).trim();
+    if (segment) {
+      pageSections.push({ pageNumber: currentPage, text: segment });
+    }
+    currentPage = Number(match[1]) || currentPage;
+    lastIdx = match.index + match[0].length;
+  }
+  const tail = text.slice(lastIdx).trim();
+  if (tail) {
+    pageSections.push({ pageNumber: currentPage, text: tail });
+  }
+
+  if (pageSections.length > 0) {
+    const out = [];
+    for (const sec of pageSections) {
+      for (const content of chunkText(sec.text, chunkSize, overlap)) {
+        out.push({
+          content,
+          pageStart: sec.pageNumber,
+          pageEnd: sec.pageNumber,
+        });
+      }
+    }
+    return out;
+  }
+
+  return chunkText(text, chunkSize, overlap).map((content) => ({
+    content,
+    pageStart: null,
+    pageEnd: null,
+  }));
 }

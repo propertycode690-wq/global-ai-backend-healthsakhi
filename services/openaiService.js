@@ -109,26 +109,67 @@ export const callOpenAI = async ({
       };
     }
 
-    // 5. Instantiate Client using Kimi AI (Moonshot) or OpenAI base URL
+    // 5. Instantiate Client with explicit 25s timeout (retries handled explicitly below)
     const client = new OpenAI({
       apiKey: creds.apiKey,
       baseURL: creds.baseURL,
+      timeout: overrides.timeoutMs || 25000,
+      maxRetries: 0,
+      fetch: (...args) => globalThis.fetch(...args),
     });
 
     const model = overrides.model || (creds.provider.includes('Kimi') ? creds.defaultModel : (config.model || creds.defaultModel));
-    const isKimiPro = model.includes('k3.1') || model.includes('k2.8') || creds.provider.includes('Kimi');
-    const temperature = isKimiPro
-      ? 1
-      : (overrides.temperature !== undefined ? overrides.temperature : (parseFloat(config.temperature) || 0.20));
+    const configuredTemp = process.env.KIMI_TEMPERATURE !== undefined
+      ? parseFloat(process.env.KIMI_TEMPERATURE)
+      : (parseFloat(config.temperature) || 0.20);
+    const rawTemperature = overrides.temperature !== undefined ? overrides.temperature : configuredTemp;
+    // Kimi reasoning model k2.8-preview strictly requires temperature = 1
+    const temperature = String(model).toLowerCase().includes('k2.8') ? 1 : rawTemperature;
     const max_tokens = overrides.max_tokens || parseInt(config.max_tokens) || 2000;
 
-    // 6. Make Chat Completions call
-    const completion = await client.chat.completions.create({
-      model,
-      messages,
-      temperature,
-      max_tokens,
-    });
+    // 6. Make Chat Completions call with bounded retries for transient/429/5xx errors only
+    const maxRetries = overrides.maxRetries ?? 2;
+    const baseDelayMs = overrides.retryDelayMs ?? 300;
+    let completion = null;
+    let lastError = null;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      try {
+        completion = await client.chat.completions.create({
+          model,
+          messages,
+          temperature,
+          max_tokens,
+        });
+        break;
+      } catch (callErr) {
+        lastError = callErr;
+        const status = callErr?.status ?? callErr?.response?.status ?? null;
+        const code = callErr?.code || callErr?.name || '';
+        const msgLower = String(callErr?.message || '').toLowerCase();
+
+        const isNonRetryable = status !== null && [400, 401, 403, 404, 422].includes(Number(status));
+        const isRetryable =
+          !isNonRetryable &&
+          (status === 429 ||
+            (status !== null && Number(status) >= 500) ||
+            ['ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'AbortError', 'APIConnectionTimeoutError'].includes(code) ||
+            msgLower.includes('timeout') ||
+            msgLower.includes('fetch failed') ||
+            msgLower.includes('rate limit'));
+
+        if (!isRetryable || attempt >= maxRetries) {
+          throw callErr;
+        }
+
+        const waitMs = baseDelayMs * Math.pow(2, attempt);
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+      }
+    }
+
+    if (!completion && lastError) {
+      throw lastError;
+    }
 
     const reply = completion.choices[0]?.message?.content || '';
     const usage = completion.usage || {};
@@ -159,7 +200,15 @@ export const callOpenAI = async ({
       },
     };
   } catch (err) {
-    const errorMsg = err.response?.data?.error?.message || err.message;
+    const status = err?.status ?? err?.response?.status ?? null;
+    const safeErrorMsg =
+      status === 401 || status === 403
+        ? 'AI provider authentication failed.'
+        : status === 429
+        ? 'AI provider rate limit exceeded. Please try again shortly.'
+        : err?.name === 'APIConnectionTimeoutError' || String(err?.message || '').toLowerCase().includes('timeout')
+        ? 'AI provider request timed out.'
+        : 'AI service temporarily unavailable.';
     const creds = getAiCredentials();
 
     // Log failure to database
@@ -174,14 +223,14 @@ export const callOpenAI = async ({
       completionTokens: 0,
       model: overrides.model || creds?.defaultModel || 'unknown',
       status: 'error',
-      errorMessage: errorMsg,
+      errorMessage: `${status || 'ERR'}: ${safeErrorMsg}`,
     });
 
-    console.error(`[AI Service] Error in module "${module}":`, errorMsg);
+    console.error(`[AI Service] Error in module "${module}":`, safeErrorMsg);
     return {
       success: false,
       reply: null,
-      error: errorMsg,
+      error: safeErrorMsg,
     };
   }
 };

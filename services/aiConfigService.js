@@ -39,17 +39,40 @@ export async function getAiConfig() {
  */
 export async function updateAiConfig(updates) {
   try {
-    const { model, temperature, max_tokens, enabled_modules, system_prompt_chat } = updates;
-    await pool.query(
-      `UPDATE ai_config SET 
-        model = COALESCE(?, model),
-        temperature = COALESCE(?, temperature),
-        max_tokens = COALESCE(?, max_tokens),
-        enabled_modules = COALESCE(?, enabled_modules),
-        system_prompt_chat = COALESCE(?, system_prompt_chat)
-       ORDER BY id DESC LIMIT 1`,
-      [model, temperature, max_tokens, enabled_modules ? JSON.stringify(enabled_modules) : null, system_prompt_chat]
-    );
+    const {
+      model = null,
+      temperature = null,
+      max_tokens = null,
+      enabled_modules = null,
+      system_prompt_chat = null,
+    } = updates || {};
+    const serializedModules = enabled_modules != null ? JSON.stringify(enabled_modules) : null;
+
+    const [existing] = await pool.query('SELECT id FROM ai_config ORDER BY id DESC LIMIT 1');
+    if (!existing || existing.length === 0) {
+      await pool.query(
+        `INSERT INTO ai_config (model, temperature, max_tokens, enabled_modules, system_prompt_chat)
+         VALUES (?, ?, ?, ?, ?)`,
+        [
+          model ?? 'gpt-4o',
+          temperature ?? 0.2,
+          max_tokens ?? 2000,
+          serializedModules ?? JSON.stringify({ chat: true, documents: true, scoring: true }),
+          system_prompt_chat ?? 'You are a certified, accurate Document AI Assistant for Global Health AI. Answer only from the provided document context.',
+        ]
+      );
+    } else {
+      await pool.query(
+        `UPDATE ai_config SET 
+          model = COALESCE(?, model),
+          temperature = COALESCE(?, temperature),
+          max_tokens = COALESCE(?, max_tokens),
+          enabled_modules = COALESCE(?, enabled_modules),
+          system_prompt_chat = COALESCE(?, system_prompt_chat)
+         WHERE id = ?`,
+        [model, temperature, max_tokens, serializedModules, system_prompt_chat, existing[0].id]
+      );
+    }
     cachedConfig = null; // Invalidate cache
     return true;
   } catch (err) {

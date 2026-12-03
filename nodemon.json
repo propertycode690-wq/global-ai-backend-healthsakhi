@@ -1,5 +1,0 @@
-{
-  "watch": ["routes", "services", "config", "server.js"],
-  "ext": "js,json",
-  "ignore": ["test_*.js", "scripts/**", "*.log", "uploads/**"]
-}

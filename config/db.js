@@ -91,6 +91,15 @@ export async function initializeDatabase() {
       );
     `);
 
+    const [docCols] = await connection.query('SHOW COLUMNS FROM documents');
+    const docColNames = docCols.map((c) => c.Field);
+    if (!docColNames.includes('tags')) {
+      await connection.query('ALTER TABLE documents ADD COLUMN tags TEXT NULL').catch(() => {});
+    }
+    if (!docColNames.includes('description')) {
+      await connection.query('ALTER TABLE documents ADD COLUMN description TEXT NULL').catch(() => {});
+    }
+
     // Seed default baseline documents if table is empty
     const [docRows] = await connection.query('SELECT id FROM documents LIMIT 1');
     if (docRows.length === 0) {
