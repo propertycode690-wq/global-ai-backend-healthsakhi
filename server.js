@@ -63,6 +63,11 @@ app.use('/api', chatRoutes);
 app.use('/api/documents', requireAdminAccess, documentRoutes);
 app.use('/api/config', requireAdminAccess, configRoutes);
 
+// Lightweight liveness endpoint (no DB or AI provider call)
+app.get('/health', (_req, res) => {
+  return res.status(200).json({ ok: true, ts: Date.now() });
+});
+
 // Health check endpoint (with real DB ping)
 app.get('/api/health', async (req, res) => {
   const creds = getAiCredentials();
@@ -111,6 +116,14 @@ async function startServer() {
     console.log(`=======================================================`);
   });
 }
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[Server] Unhandled Promise Rejection:', reason?.message || reason);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('[Server] Uncaught Exception:', err?.message || err);
+});
 
 startServer().catch(err => {
   console.error('[Server] Startup failed:', err);

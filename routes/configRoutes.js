@@ -3,6 +3,8 @@ import OpenAI from 'openai';
 import { getAiConfig, updateAiConfig } from '../services/aiConfigService.js';
 import { requireAdminAccess } from '../middleware/realAuthMiddleware.js';
 import { getAiCredentials, callOpenAI } from '../services/openaiService.js';
+import { callGeminiInteraction } from '../services/geminiService.js';
+import { getUsageTelemetry } from '../services/costService.js';
 import { getEmbeddingConfig } from '../services/embeddingService.js';
 import { isPersistentStorageConfigured } from '../services/storageService.js';
 import { getKnowledgeBaseStats, retrieveGroundedContext } from '../services/documentStore.js';
@@ -54,16 +56,27 @@ router.post('/test-connection', async (req, res) => {
     }
     const dbConfig = await getAiConfig();
     const model = creds.defaultModel || dbConfig?.model || 'moonshot-v1-8k';
-    const client = new OpenAI({
-      apiKey: creds.apiKey,
-      baseURL: creds.baseURL,
-      timeout: 10000,
-    });
-    await client.chat.completions.create({
-      model,
-      messages: [{ role: 'user', content: 'ping' }],
-      max_tokens: 1,
-    });
+    if (creds.type === 'gemini') {
+      await callGeminiInteraction({
+        messages: [{ role: 'user', content: 'ping' }],
+        model,
+        apiKey: creds.apiKey,
+        maxOutputTokens: 4,
+        timeoutMs: 10000,
+        maxRetries: 0,
+      });
+    } else {
+      const client = new OpenAI({
+        apiKey: creds.apiKey,
+        baseURL: creds.baseURL,
+        timeout: 10000,
+      });
+      await client.chat.completions.create({
+        model,
+        messages: [{ role: 'user', content: 'ping' }],
+        max_tokens: 1,
+      });
+    }
     return res.json({
       success: true,
       provider: creds.provider,
@@ -89,6 +102,7 @@ router.get('/telemetry', async (req, res) => {
     const dbConfig = await getAiConfig();
     const embeddingCfg = getEmbeddingConfig();
     const kbStats = await getKnowledgeBaseStats();
+    const usageTelemetry = await getUsageTelemetry();
     const [recentLogs] = await pool.query(
       'SELECT id, module, model, status, tokens_used, created_at FROM ai_logs ORDER BY created_at DESC LIMIT 10'
     ).catch(() => [[]]);
@@ -106,6 +120,7 @@ router.get('/telemetry', async (req, res) => {
         ocrConfigured: Boolean((process.env.OCR_API_URL || '').trim()),
         persistentStorageConfigured: isPersistentStorageConfigured(),
         kbStats,
+        usageTelemetry,
         recentLogs,
       },
     });

@@ -269,6 +269,61 @@ portalRouter.delete('/conversations/:id', async (req, res) => {
   }
 });
 
+// DPDP Right to Access / Data Export (authenticated user's own data only)
+portalRouter.get('/export', async (req, res) => {
+  try {
+    await ensurePortalTables();
+    const email = req.portalEmail;
+    const [[profiles], [conversations], [reports], [consents]] = await Promise.all([
+      pool.query('SELECT profile_json, settings_json, updated_at FROM patient_profiles WHERE user_email = ?', [email]),
+      pool.query('SELECT id, title, messages_json, updated_at FROM patient_conversations WHERE user_email = ?', [email]),
+      pool.query('SELECT id, title, summary, category, created_at FROM patient_reports WHERE user_email = ?', [email]),
+      pool.query('SELECT id, consent_type, consent_status, consent_version, created_at FROM dpdp_consent_audit WHERE user_email = ? ORDER BY created_at DESC', [email]),
+    ]);
+    return res.json({
+      success: true,
+      exportedAt: new Date().toISOString(),
+      userEmail: email,
+      aiDataSharingNotice: 'Symptom queries sent to the AI chatbot are processed by the configured external AI provider when active; no personal profile fields are attached to AI prompts.',
+      data: {
+        profile: profiles[0] || null,
+        conversations,
+        reports,
+        consentAudit: consents,
+      },
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// DPDP Right to Erasure / Account Data Deletion (authenticated user's own data only)
+portalRouter.delete('/account', async (req, res) => {
+  try {
+    await ensurePortalTables();
+    const email = req.portalEmail;
+    const [convRes] = await pool.query('DELETE FROM patient_conversations WHERE user_email = ?', [email]);
+    const [repRes] = await pool.query('DELETE FROM patient_reports WHERE user_email = ?', [email]);
+    const [profRes] = await pool.query('DELETE FROM patient_profiles WHERE user_email = ?', [email]);
+    const auditId = 'cons-' + Date.now().toString(36) + '-' + crypto.randomBytes(2).toString('hex');
+    await pool.query(
+      'INSERT INTO dpdp_consent_audit (id, user_email, consent_type, consent_status, consent_version) VALUES (?, ?, ?, ?, ?)',
+      [auditId, email, 'dpdp_erasure', 'withdrawn', '2023-v1']
+    );
+    return res.json({
+      success: true,
+      deleted: {
+        conversations: convRes.affectedRows || 0,
+        reports: repRes.affectedRows || 0,
+        profiles: profRes.affectedRows || 0,
+      },
+      auditId,
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
 // Reports
 portalRouter.get('/reports', async (req, res) => {
   try {
@@ -331,6 +386,61 @@ portalRouter.delete('/reports/:id', async (req, res) => {
       return res.status(404).json({ success: false, error: 'Report not found.' });
     }
     return res.json({ success: true, deletedId: req.params.id });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// DPDP Right to Access / Data Export (authenticated user's own data only)
+portalRouter.get('/export', async (req, res) => {
+  try {
+    await ensurePortalTables();
+    const email = req.portalEmail;
+    const [[profiles], [conversations], [reports], [consents]] = await Promise.all([
+      pool.query('SELECT profile_json, settings_json, updated_at FROM patient_profiles WHERE user_email = ?', [email]),
+      pool.query('SELECT id, title, messages_json, updated_at FROM patient_conversations WHERE user_email = ?', [email]),
+      pool.query('SELECT id, title, summary, category, created_at FROM patient_reports WHERE user_email = ?', [email]),
+      pool.query('SELECT id, consent_type, consent_status, consent_version, created_at FROM dpdp_consent_audit WHERE user_email = ? ORDER BY created_at DESC', [email]),
+    ]);
+    return res.json({
+      success: true,
+      exportedAt: new Date().toISOString(),
+      userEmail: email,
+      aiDataSharingNotice: 'Symptom queries sent to the AI chatbot are processed by the configured external AI provider when active; no personal profile fields are attached to AI prompts.',
+      data: {
+        profile: profiles[0] || null,
+        conversations,
+        reports,
+        consentAudit: consents,
+      },
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// DPDP Right to Erasure / Account Data Deletion (authenticated user's own data only)
+portalRouter.delete('/account', async (req, res) => {
+  try {
+    await ensurePortalTables();
+    const email = req.portalEmail;
+    const [convRes] = await pool.query('DELETE FROM patient_conversations WHERE user_email = ?', [email]);
+    const [repRes] = await pool.query('DELETE FROM patient_reports WHERE user_email = ?', [email]);
+    const [profRes] = await pool.query('DELETE FROM patient_profiles WHERE user_email = ?', [email]);
+    const auditId = 'cons-' + Date.now().toString(36) + '-' + crypto.randomBytes(2).toString('hex');
+    await pool.query(
+      'INSERT INTO dpdp_consent_audit (id, user_email, consent_type, consent_status, consent_version) VALUES (?, ?, ?, ?, ?)',
+      [auditId, email, 'dpdp_erasure', 'withdrawn', '2023-v1']
+    );
+    return res.json({
+      success: true,
+      deleted: {
+        conversations: convRes.affectedRows || 0,
+        reports: repRes.affectedRows || 0,
+        profiles: profRes.affectedRows || 0,
+      },
+      auditId,
+    });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });
   }

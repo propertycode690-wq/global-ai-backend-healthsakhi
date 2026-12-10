@@ -146,12 +146,16 @@ export function rankChunksForQuery(candidateChunks, query, options = {}) {
       if (lowerContent.includes(term)) keywordScore += 3;
     }
 
-    const catMatched = isStrictCategory ? matchesCategoryDomain(ch, normalizedCat) : true;
+    const chunkCatNorm = (ch.category || '').trim().toLowerCase().replace(/[-_]+/g, ' ');
+    const targetCatNorm = normalizedCat ? normalizedCat.replace(/[-_]+/g, ' ') : '';
+    const directCategoryMatch = Boolean(targetCatNorm && chunkCatNorm && chunkCatNorm === targetCatNorm);
+
+    const catMatched = isStrictCategory ? (directCategoryMatch || matchesCategoryDomain(ch, normalizedCat)) : true;
     if (isStrictCategory && !catMatched) {
       continue;
     }
-    if (isStrictCategory && catMatched && keywordScore > 0) {
-      keywordScore += 10;
+    if ((directCategoryMatch || (isStrictCategory && catMatched)) && keywordScore > 0) {
+      keywordScore += directCategoryMatch ? 15 : 10;
     }
 
     let semanticScore = 0;
@@ -957,21 +961,68 @@ export async function retrieveGroundedContext(query = '', options = {}) {
       whereClauses.push(`(${matchConditions.join(' OR ')})`);
     }
 
-    const [rows] = await pool.query(
+    const orderClause = terms.length > 0
+      ? 'ORDER BY MATCH(c.title, c.card_id, c.content) AGAINST (? IN NATURAL LANGUAGE MODE) DESC'
+      : 'ORDER BY c.id DESC';
+    const queryParams = terms.length > 0 ? [...params, terms.join(' ')] : params;
+
+    let [rows] = await pool.query(
       `SELECT c.chunk_id, c.document_id, c.chunk_type, c.card_id, c.title, c.category,
               c.page_start, c.page_end, c.content, c.content_sha256, c.embedding_json, c.is_incomplete,
               d.title AS document_title, d.file_name, d.approval_status, d.ingestion_status
        FROM document_chunks c
        INNER JOIN documents d ON d.id = c.document_id
        WHERE ${whereClauses.join(' AND ')}
+       ${orderClause}
        LIMIT 100`,
-      params
+      queryParams
     );
 
-    const candidates = rows.map((r) => ({
-      ...r,
-      embedding: typeof r.embedding_json === 'string' ? JSON.parse(r.embedding_json) : r.embedding_json,
-    }));
+    if (rows.length === 0 && terms.length > 0) {
+      const likeWhere = [
+        "d.approval_status = 'approved'",
+        "d.ingestion_status = 'extracted'",
+        'c.is_incomplete = 0',
+        "c.chunk_type IN ('clinical_card', 'unstructured_fallback')",
+      ];
+      const likeParams = [];
+      if (documentId) {
+        likeWhere.push('d.id = ?');
+        likeParams.push(documentId);
+      }
+      const termLikes = terms.slice(0, 6).map(() => '(c.title LIKE ? OR c.card_id LIKE ? OR c.content LIKE ?)');
+      for (const term of terms.slice(0, 6)) {
+        const pat = `%${term}%`;
+        likeParams.push(pat, pat, pat);
+      }
+      likeWhere.push(`(${termLikes.join(' OR ')})`);
+      const [likeRows] = await pool.query(
+        `SELECT c.chunk_id, c.document_id, c.chunk_type, c.card_id, c.title, c.category,
+                c.page_start, c.page_end, c.content, c.content_sha256, c.embedding_json, c.is_incomplete,
+                d.title AS document_title, d.file_name, d.approval_status, d.ingestion_status
+         FROM document_chunks c
+         INNER JOIN documents d ON d.id = c.document_id
+         WHERE ${likeWhere.join(' AND ')}
+         ORDER BY c.id DESC
+         LIMIT 100`,
+        likeParams
+      );
+      rows = likeRows;
+    }
+
+    const candidates = rows.map((r) => {
+      let embedding = null;
+      if (typeof r.embedding_json === 'string' && r.embedding_json.trim()) {
+        try {
+          embedding = JSON.parse(r.embedding_json);
+        } catch {
+          embedding = null;
+        }
+      } else if (Array.isArray(r.embedding_json)) {
+        embedding = r.embedding_json;
+      }
+      return { ...r, embedding };
+    });
 
     const ranked = rankChunksForQuery(candidates, trimmed, { topK, queryEmbedding, approvedOnly: true, category });
     return {

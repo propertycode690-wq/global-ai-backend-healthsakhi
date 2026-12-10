@@ -14,6 +14,10 @@ import { pool } from '../config/db.js';
 const router = express.Router();
 
 const MAX_MESSAGE_CHARS = 2000;
+const MAX_RAG_CONTEXT_CHARS = 6000;
+const CHAT_CACHE_TTL_MS = 5 * 60 * 1000;
+const CHAT_CACHE_MAX_ENTRIES = 100;
+const chatResponseCache = new Map();
 const CHAT_RATE_WINDOW_MS = 60 * 1000;
 const CHAT_RATE_MAX = 30;
 const chatRateBuckets = new Map();
@@ -67,13 +71,13 @@ COMMUNICATION STYLE (HUMAN DOCTOR CONSULTATION):
 CRITICAL RULES FOR ACCURACY AND SAFETY:
 1. Base all medical facts STRICTLY on the verified clinical guidance provided below, and stay focused within the patient's selected category card.
 2. If the patient's question is not covered in the verified guidance for their selected category, reply warmly in the selected language (for English: "I don't have verified clinical guidance on this specific topic in my current reference notes yet. Please consult a qualified doctor in person so they can examine you properly."). Do NOT fabricate facts, invent drug dosages, or speculate.
-3. STRICT LANGUAGE RULE: You MUST reply ONLY in the Selected UI Language specified in the prompt (currently English). Do NOT use Hinglish, Hindi, or any other language.
+3. STRICT LANGUAGE RULE: You MUST reply ONLY in the Selected UI Language specified in the prompt (English, Hindi, Marathi, Gujarati, Bengali, or Arabic). Never mix languages.
 4. Reference Attribution: At the end of your guidance, include the verified source reference, e.g. [Source: <Document Title>].
 5. NEVER prescribe medications or give definitive disease diagnoses.
 6. CONVERSATIONAL CLINICAL FLOW:
-   - Give the key verified guidance clearly in a warm physician voice, followed by 1 short, gentle follow-up question to understand the patient's situation better (without repeating details they already shared).
+   - Answer ONLY the exact question asked, concisely and clearly in a warm physician voice.
    - STRICTLY FORBIDDEN: Do NOT dump long checklists or multiple unrelated cards.
-   - If the patient asks a short follow-up ("tell me more", etc.), continue naturally on that same topic.
+   - Include 2-3 short, relevant clickable follow-up questions in "followUpQuestions" (in the Selected UI Language, grounded in the provided document context).
 7. You MUST output a valid JSON object at the very end of your response, enclosed in triple backticks:
 \`\`\`json
 {
@@ -81,6 +85,7 @@ CRITICAL RULES FOR ACCURACY AND SAFETY:
   "confidence_score": 90,
   "topic": null,
   "urgency": "GREEN",
+  "followUpQuestions": [],
   "name": null,
   "phone": null,
   "lead_score": 0,
@@ -142,12 +147,35 @@ router.post('/chat', async (req, res) => {
       ? `${safeHistory[safeHistory.length - 1].content} ${trimmedMsg}`
       : trimmedMsg;
     const retrieval = await retrieveGroundedContext(searchQuery, { documentId, topK, language, category });
-    const documentContext = retrieval.contextText || '';
+    const rawDocumentContext = retrieval.contextText || '';
+    const documentContext = rawDocumentContext.length > MAX_RAG_CONTEXT_CHARS
+      ? rawDocumentContext.slice(0, MAX_RAG_CONTEXT_CHARS)
+      : rawDocumentContext;
+
+    const canUseSafeCache = safeHistory.length === 0 && !isEmergency && Boolean(documentContext);
+    const cacheKey = canUseSafeCache
+      ? `${trimmedMsg.toLowerCase()}::${language || 'EN'}::${category || ''}::${documentId || ''}::${(retrieval.sources || []).join('|')}`
+      : null;
+    if (cacheKey && chatResponseCache.has(cacheKey)) {
+      const cachedEntry = chatResponseCache.get(cacheKey);
+      if (Date.now() - cachedEntry.cachedAt < CHAT_CACHE_TTL_MS) {
+        return res.json({ ...cachedEntry.payload, cached: true, tokensUsed: 0 });
+      }
+      chatResponseCache.delete(cacheKey);
+    }
 
     // 2. If no approved relevant source is found and no emergency trigger, return honest insufficient-information response without asking LLM to guess
     if (!documentContext && !isEmergency) {
-      const insufficientReply =
-        "I'm sorry, information about this topic is not available in our company-approved clinical documents right now. Please consult a qualified healthcare professional for personalized medical advice.";
+      const langCode = String(language || 'EN').toUpperCase();
+      const insufficientByLang = {
+        EN: "I'm sorry, information about this topic is not available in our company-approved clinical documents right now. Please consult a qualified healthcare professional for personalized medical advice.",
+        HI: 'क्षमा करें, इस विषय की जानकारी अभी हमारे स्वीकृत क्लिनिकल दस्तावेज़ों में उपलब्ध नहीं है। व्यक्तिगत चिकित्सा सलाह के लिए कृपया योग्य डॉक्टर से परामर्श लें।',
+        MR: 'क्षमस्व, या विषयाची माहिती सध्या आमच्या मंजूर क्लिनिकल दस्तऐवजांमध्ये उपलब्ध नाही. वैयक्तिक वैद्यकीय सल्ल्यासाठी कृपया पात्र डॉक्टरांचा सल्ला घ्या.',
+        GU: 'માફ કરશો, આ વિષયની માહિતી હાલમાં અમારા મંજૂર ક્લિનિકલ દસ્તાવેજોમાં ઉપલબ્ધ નથી. વ્યક્તિગત તબીબી સલાહ માટે કૃપા કરીને લાયકાત ધરાવતા ડૉક્ટરની સલાહ લો.',
+        BN: 'দুঃখিত, এই বিষয়ে তথ্য বর্তমানে আমাদের অনুমোদিত ক্লিনিক্যাল নথিতে উপলব্ধ নেই। ব্যক্তিগত চিকিৎসা পরামর্শের জন্য অনুগ্রহ করে একজন যোগ্য চিকিৎসকের সাথে পরামর্শ করুন।',
+        AR: 'عذرًا، المعلومات حول هذا الموضوع غير متوفرة حاليًا في مستنداتنا السريرية المعتمدة. يرجى استشارة طبيب مؤهل للحصول على مشورة طبية مخصصة.',
+      };
+      const insufficientReply = insufficientByLang[langCode] || insufficientByLang.EN;
       return res.json({
         success: true,
         replyText: insufficientReply,
@@ -176,9 +204,16 @@ router.post('/chat', async (req, res) => {
       });
     }
 
-    const langLabel = (!language || language.toUpperCase() === 'EN')
-      ? 'English ONLY (Respond strictly in pure English. NEVER use Hinglish, Hindi, or any other language.)'
-      : language;
+    const langCode = String(language || 'EN').toUpperCase();
+    const langLabels = {
+      EN: 'English ONLY (Respond strictly in pure English. NEVER use Hinglish, Hindi, or any other language.)',
+      HI: 'Hindi ONLY (Respond in clear Hindi using Devanagari script.)',
+      MR: 'Marathi ONLY (Respond in clear Marathi using Devanagari script.)',
+      GU: 'Gujarati ONLY (Respond in clear Gujarati script.)',
+      BN: 'Bengali ONLY (Respond in clear Bengali script.)',
+      AR: 'Arabic ONLY (Respond in clear Modern Standard Arabic, RTL.)',
+    };
+    const langLabel = langLabels[langCode] || langLabels.EN;
     let dynamicSystemPrompt = STRICT_DOCUMENT_SYSTEM_PROMPT +
       `\n\n[SELECTED UI LANGUAGE]: ${langLabel}\n[SELECTED CATEGORY FOCUS]: ${category || 'General'}\n\n${buildConversationGuidancePrompt(conversationState)}`;
 
@@ -282,17 +317,35 @@ router.post('/chat', async (req, res) => {
       }
     }
 
-    return res.json({
+    const followUpQuestions = Array.isArray(metadata?.followUpQuestions)
+      ? metadata.followUpQuestions.map((q) => String(q || '').trim()).filter(Boolean).slice(0, 3)
+      : [];
+
+    const responsePayload = {
       success: true,
       replyText: cleanReply,
       reply: cleanReply,
       sources: retrieval.sources || [],
       sourceDetails: retrieval.sourceDetails || [],
+      followUpQuestions,
       metadata,
       extractedData: metadata,
       urgency: metadata.urgency || (isEmergency ? 'RED' : 'GREEN'),
       tokensUsed: aiResponse.usage?.total_tokens || 0,
-    });
+      usage: aiResponse.usage || null,
+      provider: aiResponse.provider,
+      model: aiResponse.model,
+    };
+
+    if (cacheKey) {
+      if (chatResponseCache.size >= CHAT_CACHE_MAX_ENTRIES) {
+        const oldestKey = chatResponseCache.keys().next().value;
+        chatResponseCache.delete(oldestKey);
+      }
+      chatResponseCache.set(cacheKey, { cachedAt: Date.now(), payload: responsePayload });
+    }
+
+    return res.json(responsePayload);
   } catch (error) {
     console.error('[Chat Route] Unhandled error:', error);
     return res.status(500).json({
@@ -364,7 +417,7 @@ router.post('/chat/attachment', chatAttachmentUpload.single('file'), async (req,
           error: 'Image/prescription OCR analysis is not configured on the server (OCR_API_URL missing). Please upload a text-based PDF, DOCX, or TXT report instead.',
         });
       }
-      const ocrChecked = await extractTextWithOcrIfNeeded(tempPath, { text: '', numpages: 1 });
+      const ocrChecked = await extractTextWithOcrIfNeeded(tempPath, { text: '', numpages: 1, isScannedLikely: true });
       if (ocrChecked.ocrError) {
         return res.status(422).json({ success: false, error: ocrChecked.ocrError });
       }

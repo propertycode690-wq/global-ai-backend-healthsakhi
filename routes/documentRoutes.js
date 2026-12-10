@@ -1,4 +1,5 @@
 import express from 'express';
+import { pool } from '../config/db.js';
 import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
@@ -94,6 +95,17 @@ router.post('/upload', upload.single('file'), async (req, res) => {
       tags = null,
       description = null,
     } = req.body;
+
+    if (typeof req.body?.category === 'string' && !req.body.category.trim()) {
+      return res.status(400).json({ success: false, error: 'Primary Medical Category is required.' });
+    }
+    const [inactiveMatch] = await pool.query(
+      'SELECT id FROM clinical_categories WHERE (name = ? OR slug = ?) AND is_active = 0 LIMIT 1',
+      [category, category]
+    ).catch(() => [[]]);
+    if (inactiveMatch.length > 0) {
+      return res.status(400).json({ success: false, error: 'Selected medical category is inactive.' });
+    }
 
     const filePath = req.file.path;
     const fileName = req.file.originalname;
@@ -454,6 +466,106 @@ router.get('/', async (req, res) => {
     return res.json({ success: true, count: docs.length, documents: docs });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+/**
+ * PATCH /api/documents/:id/language-approval
+ * Independent EN / HI / MR / GU / BN / AR clinical approval or rejection.
+ */
+router.patch('/:id/language-approval', async (req, res) => {
+  const lang = String(req.body?.language || '').toLowerCase();
+  const action = String(req.body?.action || '').toLowerCase();
+  const reason = String(req.body?.reason || '').trim();
+  if (!['en', 'hi', 'mr', 'gu', 'bn', 'ar'].includes(lang)) {
+    return res.status(400).json({ success: false, error: 'language must be en, hi, mr, gu, bn, or ar.' });
+  }
+  if (!['approve', 'reject'].includes(action)) {
+    return res.status(400).json({ success: false, error: 'action must be approve or reject.' });
+  }
+  if (action === 'reject' && !reason) {
+    return res.status(400).json({ success: false, error: 'Rejection reason is required.' });
+  }
+  const reviewer = req.realUser?.email || req.adminUser?.email || 'admin';
+  const col = `${lang}_approved`;
+  const val = action === 'approve' ? 1 : 0;
+  try {
+    const [result] = await pool.query(
+      `UPDATE documents SET ${col} = ?, reviewer_name = ?, last_reviewed_at = NOW() WHERE id = ?`,
+      [val, reviewer, req.params.id]
+    );
+    if (result.affectedRows === 0) {
+      return res.status(404).json({ success: false, error: 'Document not found.' });
+    }
+    return res.json({ success: true, id: req.params.id, language: lang, approved: Boolean(val), reviewer });
+  } catch (error) {
+    if (error.code === 'ER_BAD_FIELD_ERROR') {
+      return res.status(503).json({ success: false, error: 'governance_migration_pending' });
+    }
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+/**
+ * GET /api/documents/:id/versions
+ * Returns immutable version history for a document.
+ */
+router.get('/:id/versions', async (req, res) => {
+  try {
+    const [rows] = await pool.query(
+      'SELECT id, document_id, version_number, created_by, rollback_from_version, created_at FROM document_versions WHERE document_id = ? ORDER BY created_at DESC',
+      [req.params.id]
+    );
+    return res.json({ success: true, versions: rows });
+  } catch (error) {
+    if (error.code === 'ER_NO_SUCH_TABLE') {
+      return res.status(503).json({ success: false, error: 'governance_migration_pending' });
+    }
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+/**
+ * POST /api/documents/:id/rollback
+ * Restores a previous version as a new version and invalidates language approvals.
+ */
+router.post('/:id/rollback', async (req, res) => {
+  const { targetVersionId, confirm } = req.body || {};
+  if (confirm !== true || !targetVersionId) {
+    return res.status(400).json({ success: false, error: 'targetVersionId and confirm: true are required.' });
+  }
+  const actor = req.realUser?.email || req.adminUser?.email || 'admin';
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [vRows] = await conn.query(
+      'SELECT version_number, content_snapshot FROM document_versions WHERE id = ? AND document_id = ? LIMIT 1',
+      [targetVersionId, req.params.id]
+    );
+    if (vRows.length === 0) {
+      await conn.rollback();
+      return res.status(404).json({ success: false, error: 'Target version not found.' });
+    }
+    const newVerId = `ver-${Date.now().toString(36)}`;
+    const newVerNum = `${vRows[0].version_number}-rb`;
+    await conn.query(
+      'INSERT INTO document_versions (id, document_id, version_number, content_snapshot, created_by, rollback_from_version) VALUES (?, ?, ?, ?, ?, ?)',
+      [newVerId, req.params.id, newVerNum, vRows[0].content_snapshot, actor, vRows[0].version_number]
+    );
+    await conn.query(
+      'UPDATE documents SET content_version = ?, en_approved = 0, hi_approved = 0, mr_approved = 0 WHERE id = ?',
+      [newVerNum, req.params.id]
+    );
+    await conn.commit();
+    return res.json({ success: true, newVersionId: newVerId, versionNumber: newVerNum, approvalsReset: true });
+  } catch (error) {
+    await conn.rollback().catch(() => {});
+    if (error.code === 'ER_NO_SUCH_TABLE' || error.code === 'ER_BAD_FIELD_ERROR') {
+      return res.status(503).json({ success: false, error: 'governance_migration_pending' });
+    }
+    return res.status(500).json({ success: false, error: error.message });
+  } finally {
+    conn.release();
   }
 });
 

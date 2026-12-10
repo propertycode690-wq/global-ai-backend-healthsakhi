@@ -5,6 +5,7 @@ import { fileURLToPath } from 'url';
 import { getAiConfig } from './aiConfigService.js';
 import { logAiRequest } from './aiLoggerService.js';
 import { checkCostLimits } from './costService.js';
+import { getGeminiConfig, callGeminiInteraction } from './geminiService.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -14,32 +15,60 @@ dotenv.config({ path: path.join(__dirname, '../.env') });
  * Retrieve the AI API credentials (Configured for Kimi AI / Moonshot AI)
  */
 export function getAiCredentials() {
+  const preferred = (process.env.AI_PROVIDER || '').trim().toLowerCase();
+  const geminiCfg = getGeminiConfig();
+
+  // Explicit Gemini primary provider (do not silently fall back to other providers if key is missing)
+  if (preferred === 'gemini') {
+    return {
+      apiKey: geminiCfg.apiKey,
+      baseURL: 'https://generativelanguage.googleapis.com',
+      defaultModel: geminiCfg.model,
+      provider: geminiCfg.provider,
+      type: 'gemini',
+    };
+  }
+
   // 1. Kimi AI (Kimi Code / LightLab Creation Pro or Moonshot)
-  if (process.env.KIMI_API_KEY && process.env.KIMI_API_KEY.trim()) {
+  if (preferred !== 'openai' && process.env.KIMI_API_KEY && process.env.KIMI_API_KEY.trim()) {
     const isKimiCode = process.env.KIMI_API_KEY.startsWith('sk-kimi-');
     return {
       apiKey: process.env.KIMI_API_KEY.trim(),
       baseURL: process.env.KIMI_BASE_URL || (isKimiCode ? 'https://api.kimi.ai/coding/v1' : 'https://api.moonshot.cn/v1'),
       defaultModel: process.env.KIMI_MODEL || (isKimiCode ? 'k2.8-preview' : 'moonshot-v1-8k'),
       provider: 'Kimi AI (Fast)',
+      type: 'openai-compatible',
     };
   }
-  if (process.env.MOONSHOT_API_KEY && process.env.MOONSHOT_API_KEY.trim()) {
+  if (preferred !== 'openai' && process.env.MOONSHOT_API_KEY && process.env.MOONSHOT_API_KEY.trim()) {
     return {
       apiKey: process.env.MOONSHOT_API_KEY.trim(),
       baseURL: process.env.KIMI_BASE_URL || 'https://api.kimi.ai/coding/v1',
       defaultModel: process.env.KIMI_MODEL || 'k3.1-pro',
       provider: 'Kimi AI (K3.1 Pro)',
+      type: 'openai-compatible',
     };
   }
 
-  // 2. Fallback to OpenAI API Key
+  // 2. Google Gemini API (when AI_PROVIDER=auto/unset and Kimi keys absent)
+  if (geminiCfg.configured) {
+    return {
+      apiKey: geminiCfg.apiKey,
+      baseURL: 'https://generativelanguage.googleapis.com',
+      defaultModel: geminiCfg.model,
+      provider: geminiCfg.provider,
+      type: 'gemini',
+    };
+  }
+
+  // 3. Fallback to OpenAI API Key
   if (process.env.OPENAI_API_KEY && process.env.OPENAI_API_KEY.trim()) {
     return {
       apiKey: process.env.OPENAI_API_KEY.trim(),
       baseURL: process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1',
       defaultModel: process.env.OPENAI_MODEL || 'gpt-4o',
       provider: 'OpenAI',
+      type: 'openai-compatible',
     };
   }
   if (process.env.ENCODED_OPENAI_API_KEY && process.env.ENCODED_OPENAI_API_KEY.trim()) {
@@ -48,6 +77,7 @@ export function getAiCredentials() {
       baseURL: process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1',
       defaultModel: process.env.OPENAI_MODEL || 'gpt-4o',
       provider: 'OpenAI',
+      type: 'openai-compatible',
     };
   }
 
@@ -89,7 +119,7 @@ export const callOpenAI = async ({
       };
     }
 
-    // 3. Check cost limits
+    // 3. Usage monitoring hook (Pay-as-you-go: no artificial local blocks)
     const costCheck = await checkCostLimits();
     if (!costCheck.allowed) {
       return {
@@ -99,91 +129,114 @@ export const callOpenAI = async ({
       };
     }
 
-    // 4. API Credentials resolution (Kimi AI / Moonshot / OpenAI)
+    const numericUserId = Number.isInteger(Number(userId)) && Number(userId) > 0 ? Number(userId) : null;
+
+    // 4. API Credentials resolution (Gemini / Kimi AI / Moonshot / OpenAI)
     const creds = getAiCredentials();
     if (!creds || !creds.apiKey) {
+      const missingVar = creds?.type === 'gemini' ? 'GEMINI_API_KEY' : 'GEMINI_API_KEY or KIMI_API_KEY';
       return {
         success: false,
         reply: null,
-        error: 'Missing API key. Please add KIMI_API_KEY in backend/.env',
+        error: `Missing API key. Please configure ${missingVar} in backend/.env`,
       };
     }
 
-    // 5. Instantiate Client with explicit 25s timeout (retries handled explicitly below)
-    const client = new OpenAI({
-      apiKey: creds.apiKey,
-      baseURL: creds.baseURL,
-      timeout: overrides.timeoutMs || 25000,
-      maxRetries: 0,
-      fetch: (...args) => globalThis.fetch(...args),
-    });
-
-    const model = overrides.model || (creds.provider.includes('Kimi') ? creds.defaultModel : (config.model || creds.defaultModel));
+    const model = overrides.model || ((creds.type === 'gemini' || creds.provider.includes('Kimi')) ? creds.defaultModel : (config.model || creds.defaultModel));
     const configuredTemp = process.env.KIMI_TEMPERATURE !== undefined
       ? parseFloat(process.env.KIMI_TEMPERATURE)
       : (parseFloat(config.temperature) || 0.20);
     const rawTemperature = overrides.temperature !== undefined ? overrides.temperature : configuredTemp;
-    // Kimi reasoning model k2.8-preview strictly requires temperature = 1
     const temperature = String(model).toLowerCase().includes('k2.8') ? 1 : rawTemperature;
     const max_tokens = overrides.max_tokens || parseInt(config.max_tokens) || 2000;
 
-    // 6. Make Chat Completions call with bounded retries for transient/429/5xx errors only
-    const maxRetries = overrides.maxRetries ?? 2;
-    const baseDelayMs = overrides.retryDelayMs ?? 300;
-    let completion = null;
-    let lastError = null;
+    let reply = '';
+    let usage = {};
 
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      try {
-        completion = await client.chat.completions.create({
-          model,
-          messages,
-          temperature,
-          max_tokens,
-        });
-        break;
-      } catch (callErr) {
-        lastError = callErr;
-        const status = callErr?.status ?? callErr?.response?.status ?? null;
-        const code = callErr?.code || callErr?.name || '';
-        const msgLower = String(callErr?.message || '').toLowerCase();
+    if (creds.type === 'gemini') {
+      const geminiRes = await callGeminiInteraction({
+        messages,
+        model,
+        apiKey: creds.apiKey,
+        temperature,
+        maxOutputTokens: max_tokens,
+        timeoutMs: overrides.timeoutMs || 25000,
+        maxRetries: overrides.maxRetries ?? 2,
+        retryDelayMs: overrides.retryDelayMs ?? 300,
+      });
+      reply = geminiRes.reply || '';
+      usage = geminiRes.usage || {};
+    } else {
+      // 5. Instantiate OpenAI-compatible Client
+      const client = new OpenAI({
+        apiKey: creds.apiKey,
+        baseURL: creds.baseURL,
+        timeout: overrides.timeoutMs || 25000,
+        maxRetries: 0,
+        fetch: (...args) => globalThis.fetch(...args),
+      });
 
-        const isNonRetryable = status !== null && [400, 401, 403, 404, 422].includes(Number(status));
-        const isRetryable =
-          !isNonRetryable &&
-          (status === 429 ||
-            (status !== null && Number(status) >= 500) ||
-            ['ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'AbortError', 'APIConnectionTimeoutError'].includes(code) ||
-            msgLower.includes('timeout') ||
-            msgLower.includes('fetch failed') ||
-            msgLower.includes('rate limit'));
+      const maxRetries = overrides.maxRetries ?? 2;
+      const baseDelayMs = overrides.retryDelayMs ?? 300;
+      let completion = null;
+      let lastError = null;
 
-        if (!isRetryable || attempt >= maxRetries) {
-          throw callErr;
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        try {
+          completion = await client.chat.completions.create({
+            model,
+            messages,
+            temperature,
+            max_tokens,
+          });
+          break;
+        } catch (callErr) {
+          lastError = callErr;
+          const status = callErr?.status ?? callErr?.response?.status ?? null;
+          const code = callErr?.code || callErr?.name || '';
+          const msgLower = String(callErr?.message || '').toLowerCase();
+
+          const isNonRetryable = status !== null && [400, 401, 403, 404, 422].includes(Number(status));
+          const isRetryable =
+            !isNonRetryable &&
+            (status === 429 ||
+              (status !== null && Number(status) >= 500) ||
+              ['ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'AbortError', 'APIConnectionTimeoutError'].includes(code) ||
+              msgLower.includes('timeout') ||
+              msgLower.includes('fetch failed') ||
+              msgLower.includes('rate limit'));
+
+          if (!isRetryable || attempt >= maxRetries) {
+            throw callErr;
+          }
+
+          const waitMs = baseDelayMs * Math.pow(2, attempt);
+          await new Promise((resolve) => setTimeout(resolve, waitMs));
         }
-
-        const waitMs = baseDelayMs * Math.pow(2, attempt);
-        await new Promise((resolve) => setTimeout(resolve, waitMs));
       }
+
+      if (!completion && lastError) {
+        throw lastError;
+      }
+
+      reply = completion.choices[0]?.message?.content || '';
+      usage = completion.usage || {};
     }
 
-    if (!completion && lastError) {
-      throw lastError;
-    }
-
-    const reply = completion.choices[0]?.message?.content || '';
-    const usage = completion.usage || {};
+    const actualPromptTokens = Number(usage.prompt_tokens || 0);
+    const actualCompletionTokens = Number(usage.completion_tokens || 0);
+    const totalTokens = Number(usage.total_tokens ?? (actualPromptTokens + actualCompletionTokens));
 
     // 7. Log success to database
     await logAiRequest({
-      userId,
+      userId: numericUserId,
       leadId,
       module,
       prompt: messages.map(m => `[${m.role}]: ${m.content}`).join('\n').substring(0, 5000),
       response: reply.substring(0, 5000),
-      tokensUsed: usage.total_tokens || 0,
-      promptTokens: usage.prompt_tokens || 0,
-      completionTokens: usage.completion_tokens || 0,
+      tokensUsed: totalTokens,
+      promptTokens: actualPromptTokens,
+      completionTokens: actualCompletionTokens,
       model,
       status: 'success',
     });
@@ -194,9 +247,9 @@ export const callOpenAI = async ({
       provider: creds.provider,
       model,
       usage: {
-        total_tokens: usage.total_tokens || 0,
-        prompt_tokens: usage.prompt_tokens || 0,
-        completion_tokens: usage.completion_tokens || 0,
+        total_tokens: totalTokens,
+        prompt_tokens: actualPromptTokens,
+        completion_tokens: actualCompletionTokens,
       },
     };
   } catch (err) {
@@ -212,8 +265,9 @@ export const callOpenAI = async ({
     const creds = getAiCredentials();
 
     // Log failure to database
+    const numericUserId = Number.isInteger(Number(userId)) && Number(userId) > 0 ? Number(userId) : null;
     await logAiRequest({
-      userId,
+      userId: numericUserId,
       leadId,
       module,
       prompt: messages.map(m => `[${m.role}]: ${m.content}`).join('\n').substring(0, 5000),
