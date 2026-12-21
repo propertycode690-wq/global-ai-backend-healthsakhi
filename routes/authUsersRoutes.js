@@ -38,12 +38,19 @@ export async function ensureAppUsersTable() {
           updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
         );
       `);
-      // Ensure initial admin@gmail.com and user@gmail.com exist in app_users as real DB accounts
-      await pool.query(
-        `INSERT IGNORE INTO app_users (id, name, email, password_hash, role, status, avatar)
-         VALUES (?, ?, ?, ?, ?, 'Active', ?)`,
-        ['usr-default-admin', 'Dr. Pratap Madhukar', 'admin@gmail.com', hashPassword('12345678'), 'Admin', 'PM']
-      );
+      // First admin comes from env (DEFAULT_ADMIN_EMAIL / DEFAULT_ADMIN_PASSWORD), never a password in code.
+      // INSERT IGNORE: an existing account is never overwritten.
+      const seedAdminEmail = String(process.env.DEFAULT_ADMIN_EMAIL || '').trim().toLowerCase();
+      const seedAdminPassword = String(process.env.DEFAULT_ADMIN_PASSWORD || '').trim();
+      if (seedAdminEmail && seedAdminPassword.length >= 8) {
+        await pool.query(
+          `INSERT IGNORE INTO app_users (id, name, email, password_hash, role, status, avatar)
+           VALUES (?, ?, ?, ?, ?, 'Active', ?)`,
+          ['usr-default-admin', 'Dr. Pratap Madhukar', seedAdminEmail, hashPassword(seedAdminPassword), 'Admin', 'PM']
+        );
+      } else if (seedAdminEmail || seedAdminPassword) {
+        console.warn('[Auth] DEFAULT_ADMIN_EMAIL/DEFAULT_ADMIN_PASSWORD ignored: both are required and the password needs 8+ characters.');
+      }
       await pool.query(
         `INSERT IGNORE INTO app_users (id, name, email, password_hash, role, status, avatar)
          VALUES (?, ?, ?, ?, ?, 'Active', ?)`,
@@ -334,7 +341,9 @@ usersRouter.post('/', async (req, res) => {
     await ensureAppUsersTable();
     const cleanName = String(req.body?.name || '').trim();
     const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
-    const rawPass = String(req.body?.password || '').trim() || '12345678';
+    const suppliedPass = String(req.body?.password || '').trim();
+    // No password given: generate a temporary one (returned once to the admin), never a fixed default
+    const rawPass = suppliedPass || crypto.randomBytes(9).toString('base64url');
     const role = normalizeRole(req.body?.role);
 
     if (!cleanName || !cleanEmail) {
@@ -363,7 +372,11 @@ usersRouter.post('/', async (req, res) => {
       [id]
     );
 
-    return res.status(201).json({ success: true, user: toFrontendUser(created) });
+    return res.status(201).json({
+      success: true,
+      user: toFrontendUser(created),
+      ...(suppliedPass ? {} : { temporaryPassword: rawPass }),
+    });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });
   }

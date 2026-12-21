@@ -82,7 +82,7 @@ app.get('/api/health', async (req, res) => {
     status: dbConnected ? 'healthy' : 'degraded',
     dbConnected,
     timestamp: new Date().toISOString(),
-    service: 'Global Health AI Backend',
+    service: 'HealthSakhi Backend',
     database: process.env.DB_NAME || 'global_db',
     provider: creds?.provider || 'Kimi AI (Moonshot)',
     model: creds?.defaultModel || 'moonshot-v1-8k',
@@ -109,7 +109,7 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`=======================================================`);
-    console.log(`🚀 Global Health AI Backend running on http://localhost:${PORT}`);
+    console.log(`🚀 HealthSakhi Backend running on http://localhost:${PORT}`);
     console.log(`📚 Database: ${process.env.DB_NAME || 'global_db'}`);
     console.log(`🤖 AI Provider: ${creds?.provider || 'Kimi AI'} (${creds?.defaultModel || 'moonshot-v1-8k'})`);
     console.log(`🔐 JWT Auth Configured: ${hasJwtSecret ? 'yes' : 'no (local dev mode)'}`);

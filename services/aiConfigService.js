@@ -30,7 +30,7 @@ export async function getAiConfig() {
     temperature: 0.20,
     max_tokens: 2000,
     enabled_modules: JSON.stringify({ chat: true, documents: true, scoring: true }),
-    system_prompt_chat: 'You are a certified, accurate Document AI Assistant for Global Health AI. Answer only from the provided document context.',
+    system_prompt_chat: 'You are a certified, accurate Document AI Assistant for HealthSakhi. Answer only from the provided document context.',
   };
 }
 
@@ -58,7 +58,7 @@ export async function updateAiConfig(updates) {
           temperature ?? 0.2,
           max_tokens ?? 2000,
           serializedModules ?? JSON.stringify({ chat: true, documents: true, scoring: true }),
-          system_prompt_chat ?? 'You are a certified, accurate Document AI Assistant for Global Health AI. Answer only from the provided document context.',
+          system_prompt_chat ?? 'You are a certified, accurate Document AI Assistant for HealthSakhi. Answer only from the provided document context.',
         ]
       );
     } else {

@@ -54,6 +54,26 @@ export async function ensurePortalTables() {
           INDEX idx_dpdp_type_created (consent_type, created_at)
         );
       `);
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS dpdp_nominations (
+          user_email VARCHAR(190) PRIMARY KEY,
+          nominee_name VARCHAR(150) NOT NULL,
+          relationship VARCHAR(80) NOT NULL,
+          nominee_contact VARCHAR(190) NOT NULL,
+          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+        );
+      `);
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS dpdp_grievances (
+          id VARCHAR(64) PRIMARY KEY,
+          user_email VARCHAR(190) NOT NULL,
+          category VARCHAR(80) NOT NULL,
+          description TEXT NOT NULL,
+          status VARCHAR(32) NOT NULL DEFAULT 'Submitted',
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          INDEX idx_dpdp_griev_email (user_email, created_at)
+        );
+      `);
     })().catch((err) => {
       portalTablesReady = null;
       throw err;
@@ -305,6 +325,7 @@ portalRouter.delete('/account', async (req, res) => {
     const [convRes] = await pool.query('DELETE FROM patient_conversations WHERE user_email = ?', [email]);
     const [repRes] = await pool.query('DELETE FROM patient_reports WHERE user_email = ?', [email]);
     const [profRes] = await pool.query('DELETE FROM patient_profiles WHERE user_email = ?', [email]);
+    const [nomRes] = await pool.query('DELETE FROM dpdp_nominations WHERE user_email = ?', [email]);
     const auditId = 'cons-' + Date.now().toString(36) + '-' + crypto.randomBytes(2).toString('hex');
     await pool.query(
       'INSERT INTO dpdp_consent_audit (id, user_email, consent_type, consent_status, consent_version) VALUES (?, ?, ?, ?, ?)',
@@ -316,9 +337,81 @@ portalRouter.delete('/account', async (req, res) => {
         conversations: convRes.affectedRows || 0,
         reports: repRes.affectedRows || 0,
         profiles: profRes.affectedRows || 0,
+        nominations: nomRes.affectedRows || 0,
       },
       auditId,
     });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// DPDP Statutory Nomination Right (get & upsert nominee)
+portalRouter.get('/nomination', async (req, res) => {
+  try {
+    await ensurePortalTables();
+    const [rows] = await pool.query(
+      'SELECT nominee_name, relationship, nominee_contact, updated_at FROM dpdp_nominations WHERE user_email = ? LIMIT 1',
+      [req.portalEmail]
+    );
+    return res.json({ success: true, nomination: rows[0] || null });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+portalRouter.post('/nomination', async (req, res) => {
+  try {
+    await ensurePortalTables();
+    const nomineeName = String(req.body?.nomineeName || '').trim();
+    const relationship = String(req.body?.relationship || '').trim();
+    const nomineeContact = String(req.body?.nomineeContact || '').trim();
+    if (!nomineeName || !relationship || !nomineeContact) {
+      return res.status(400).json({ success: false, error: 'Nominee name, relationship, and contact are required.' });
+    }
+    await pool.query(
+      `INSERT INTO dpdp_nominations (user_email, nominee_name, relationship, nominee_contact)
+       VALUES (?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE nominee_name = VALUES(nominee_name), relationship = VALUES(relationship), nominee_contact = VALUES(nominee_contact)`,
+      [req.portalEmail, nomineeName.slice(0, 150), relationship.slice(0, 80), nomineeContact.slice(0, 190)]
+    );
+    return res.json({
+      success: true,
+      nomination: { nominee_name: nomineeName, relationship, nominee_contact: nomineeContact },
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// DPDP Privacy Grievance Submission
+portalRouter.get('/grievance', async (req, res) => {
+  try {
+    await ensurePortalTables();
+    const [rows] = await pool.query(
+      'SELECT id, category, description, status, created_at FROM dpdp_grievances WHERE user_email = ? ORDER BY created_at DESC LIMIT 20',
+      [req.portalEmail]
+    );
+    return res.json({ success: true, grievances: rows });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+portalRouter.post('/grievance', async (req, res) => {
+  try {
+    await ensurePortalTables();
+    const category = String(req.body?.category || 'Privacy Concern').trim().slice(0, 80);
+    const description = String(req.body?.description || '').trim();
+    if (!description || description.length < 10) {
+      return res.status(400).json({ success: false, error: 'Please describe your privacy concern (at least 10 characters).' });
+    }
+    const id = 'grv-' + Date.now().toString(36) + '-' + crypto.randomBytes(2).toString('hex');
+    await pool.query(
+      'INSERT INTO dpdp_grievances (id, user_email, category, description) VALUES (?, ?, ?, ?)',
+      [id, req.portalEmail, category, description.slice(0, 2000)]
+    );
+    return res.status(201).json({ success: true, id, status: 'Submitted' });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });
   }
@@ -427,6 +520,7 @@ portalRouter.delete('/account', async (req, res) => {
     const [convRes] = await pool.query('DELETE FROM patient_conversations WHERE user_email = ?', [email]);
     const [repRes] = await pool.query('DELETE FROM patient_reports WHERE user_email = ?', [email]);
     const [profRes] = await pool.query('DELETE FROM patient_profiles WHERE user_email = ?', [email]);
+    const [nomRes] = await pool.query('DELETE FROM dpdp_nominations WHERE user_email = ?', [email]);
     const auditId = 'cons-' + Date.now().toString(36) + '-' + crypto.randomBytes(2).toString('hex');
     await pool.query(
       'INSERT INTO dpdp_consent_audit (id, user_email, consent_type, consent_status, consent_version) VALUES (?, ?, ?, ?, ?)',
@@ -438,9 +532,81 @@ portalRouter.delete('/account', async (req, res) => {
         conversations: convRes.affectedRows || 0,
         reports: repRes.affectedRows || 0,
         profiles: profRes.affectedRows || 0,
+        nominations: nomRes.affectedRows || 0,
       },
       auditId,
     });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// DPDP Statutory Nomination Right (get & upsert nominee)
+portalRouter.get('/nomination', async (req, res) => {
+  try {
+    await ensurePortalTables();
+    const [rows] = await pool.query(
+      'SELECT nominee_name, relationship, nominee_contact, updated_at FROM dpdp_nominations WHERE user_email = ? LIMIT 1',
+      [req.portalEmail]
+    );
+    return res.json({ success: true, nomination: rows[0] || null });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+portalRouter.post('/nomination', async (req, res) => {
+  try {
+    await ensurePortalTables();
+    const nomineeName = String(req.body?.nomineeName || '').trim();
+    const relationship = String(req.body?.relationship || '').trim();
+    const nomineeContact = String(req.body?.nomineeContact || '').trim();
+    if (!nomineeName || !relationship || !nomineeContact) {
+      return res.status(400).json({ success: false, error: 'Nominee name, relationship, and contact are required.' });
+    }
+    await pool.query(
+      `INSERT INTO dpdp_nominations (user_email, nominee_name, relationship, nominee_contact)
+       VALUES (?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE nominee_name = VALUES(nominee_name), relationship = VALUES(relationship), nominee_contact = VALUES(nominee_contact)`,
+      [req.portalEmail, nomineeName.slice(0, 150), relationship.slice(0, 80), nomineeContact.slice(0, 190)]
+    );
+    return res.json({
+      success: true,
+      nomination: { nominee_name: nomineeName, relationship, nominee_contact: nomineeContact },
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// DPDP Privacy Grievance Submission
+portalRouter.get('/grievance', async (req, res) => {
+  try {
+    await ensurePortalTables();
+    const [rows] = await pool.query(
+      'SELECT id, category, description, status, created_at FROM dpdp_grievances WHERE user_email = ? ORDER BY created_at DESC LIMIT 20',
+      [req.portalEmail]
+    );
+    return res.json({ success: true, grievances: rows });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+portalRouter.post('/grievance', async (req, res) => {
+  try {
+    await ensurePortalTables();
+    const category = String(req.body?.category || 'Privacy Concern').trim().slice(0, 80);
+    const description = String(req.body?.description || '').trim();
+    if (!description || description.length < 10) {
+      return res.status(400).json({ success: false, error: 'Please describe your privacy concern (at least 10 characters).' });
+    }
+    const id = 'grv-' + Date.now().toString(36) + '-' + crypto.randomBytes(2).toString('hex');
+    await pool.query(
+      'INSERT INTO dpdp_grievances (id, user_email, category, description) VALUES (?, ?, ?, ?)',
+      [id, req.portalEmail, category, description.slice(0, 2000)]
+    );
+    return res.status(201).json({ success: true, id, status: 'Submitted' });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });
   }

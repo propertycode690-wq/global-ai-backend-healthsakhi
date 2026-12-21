@@ -70,7 +70,7 @@ export async function initializeDatabase() {
       const defaultModules = JSON.stringify({ chat: true, documents: true, scoring: true });
       await connection.query(`
         INSERT INTO ai_config (model, temperature, max_tokens, enabled_modules, system_prompt_chat)
-        VALUES ('gpt-4o', 0.20, 2000, ?, 'You are a certified, accurate Document AI Assistant for Global Health AI. Answer only from the provided document context.')
+        VALUES ('gpt-4o', 0.20, 2000, ?, 'You are a certified, accurate Document AI Assistant for HealthSakhi. Answer only from the provided document context.')
       `, [defaultModules]);
     }
 
