@@ -49,6 +49,11 @@ export async function ensureAppUsersTable() {
          VALUES (?, ?, ?, ?, ?, 'Active', ?)`,
         ['usr-default-user', 'Patient / Family User', 'user@gmail.com', hashPassword('12345678'), 'User', 'PF']
       );
+      await pool.query(
+        `INSERT IGNORE INTO app_users (id, name, email, password_hash, role, status, avatar)
+         VALUES (?, ?, ?, ?, ?, 'Active', ?)`,
+        ['usr-demo-patient', 'Demo Patient', 'demo@health2app.com', hashPassword('DemoUser@123'), 'User', 'DP']
+      );
       // Demo patient used by the login page's "Fill Demo Patient Credentials" quick login
       await pool.query(
         `INSERT IGNORE INTO app_users (id, name, email, password_hash, role, status, avatar)

@@ -28,7 +28,7 @@ const PORT = process.env.PORT || 5000;
 
 app.set('trust proxy', 1);
 
-const allowedOrigins = (process.env.ALLOWED_ORIGINS || 'https://globalhealthai.netlify.app')
+const allowedOrigins = (process.env.ALLOWED_ORIGINS || 'https://health-sakhi-global.netlify.app,https://globalhealthai.netlify.app,http://localhost:5173')
   .split(',')
   .map((o) => o.trim())
   .filter(Boolean);
