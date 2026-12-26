@@ -205,7 +205,7 @@ let cached = { version: null, documents: [] };
  * the database for a small fingerprint of the approved documents, so an approval, archive,
  * edit or delete shows up on the next request, even when another server made the change.
  */
-async function getCardDocuments() {
+export async function loadCardDocuments() {
   const [rows] = await pool.query(`SELECT id, category, MD5(extracted_text) AS text_hash ${CARD_DOCUMENTS}`);
   const version = JSON.stringify(rows);
   if (cached.version !== version) {
@@ -219,7 +219,7 @@ async function getCardDocuments() {
 export async function getHealthCards(categoryId) {
   const [[[category]], documents] = await Promise.all([
     pool.query('SELECT title FROM clinical_categories WHERE id = ?', [categoryId]),
-    getCardDocuments(),
+    loadCardDocuments(),
   ]);
   if (!category && !CATEGORY_GROUPS.has(categoryId)) return { groups: [], cards: [] };
   return buildCategoryCards(categoryId, documents, category?.title);

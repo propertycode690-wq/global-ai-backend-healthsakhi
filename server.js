@@ -15,6 +15,7 @@ import { feedbackRouter, settingsRouter, activitiesRouter, ensurePlatformTables 
 import { portalRouter, ensurePortalTables } from './routes/portalRoutes.js';
 import { categoriesRouter, ensureClinicalCategoriesTable } from './routes/categoriesRoutes.js';
 import { healthCardsRouter } from './routes/healthCardsRoutes.js';
+import { loadCardDocuments } from './services/healthCardsService.js';
 import chatRoutes from './routes/chatRoutes.js';
 import documentRoutes from './routes/documentRoutes.js';
 import configRoutes from './routes/configRoutes.js';
@@ -116,6 +117,8 @@ async function startServer() {
     console.log(`🤖 AI Provider: ${creds?.provider || 'Kimi AI'} (${creds?.defaultModel || 'moonshot-v1-8k'})`);
     console.log(`🔐 JWT Auth Configured: ${hasJwtSecret ? 'yes' : 'no (local dev mode)'}`);
     console.log(`=======================================================`);
+    // The first visitor should not wait for the documents to load
+    loadCardDocuments().catch((err) => console.warn('[Health Cards] Early load failed:', err.message));
   });
 }
 
