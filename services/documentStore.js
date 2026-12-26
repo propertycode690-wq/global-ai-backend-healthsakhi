@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { pool } from '../config/db.js';
+import { summarizeHealthCards } from './healthCardsService.js';
 import { parseClinicalCards } from './clinicalCardParser.js';
 import { cosineSimilarity, generateEmbedding, getEmbeddingConfig, isEmbeddingConfigured } from './embeddingService.js';
 
@@ -535,6 +536,7 @@ export async function updateDocumentApproval({ id, newStatus, changedBy = 'admin
       ingestion_status: doc.ingestion_status || 'extracted',
       status: legacyStatusLabel,
       approved_by: newStatus === 'approved' ? changedBy : doc.approved_by,
+      questionCards: summarizeHealthCards(text),
     };
   } catch (err) {
     await conn.rollback().catch(() => {});

@@ -14,6 +14,7 @@ import { authRouter, usersRouter, ensureAppUsersTable } from './routes/authUsers
 import { feedbackRouter, settingsRouter, activitiesRouter, ensurePlatformTables } from './routes/platformRoutes.js';
 import { portalRouter, ensurePortalTables } from './routes/portalRoutes.js';
 import { categoriesRouter, ensureClinicalCategoriesTable } from './routes/categoriesRoutes.js';
+import { healthCardsRouter } from './routes/healthCardsRoutes.js';
 import chatRoutes from './routes/chatRoutes.js';
 import documentRoutes from './routes/documentRoutes.js';
 import configRoutes from './routes/configRoutes.js';
@@ -59,6 +60,7 @@ app.use('/api/settings', settingsRouter);
 app.use('/api/activities', activitiesRouter);
 app.use('/api/portal', portalRouter);
 app.use('/api/categories', categoriesRouter);
+app.use('/api/health-cards', healthCardsRouter);
 app.use('/api', chatRoutes);
 app.use('/api/documents', requireAdminAccess, documentRoutes);
 app.use('/api/config', requireAdminAccess, configRoutes);

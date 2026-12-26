@@ -20,10 +20,29 @@ export function normalizePdfArtifacts(text = '') {
 }
 
 /**
+ * Joins the text pieces of one line. PDFs often store a word in several pieces to adjust
+ * letter spacing, so a space is added only where the page really shows a gap.
+ */
+function joinLinePieces(pieces) {
+  let text = '';
+  let previous = null;
+  for (const piece of [...pieces].sort((a, b) => a.x - b.x)) {
+    if (previous) {
+      const gap = (piece.x - previous.x - previous.width) / piece.size;
+      const isSameWord = previous.width > 0 && piece.size > 0 && gap > -0.3 && gap < 0.1;
+      if (!isSameWord) text += ' ';
+    }
+    text += piece.str;
+    previous = piece;
+  }
+  return text.replace(/[ \t]+/g, ' ').trim();
+}
+
+/**
  * Reconstructs lines from pdf.js textContent items using Y/X coordinates
  * so table rows, headings, and numbered entries keep their line boundaries.
  */
-function reconstructPageLines(items = []) {
+export function reconstructPageLines(items = []) {
   if (!Array.isArray(items) || items.length === 0) return '';
 
   const lines = [];
@@ -38,18 +57,17 @@ function reconstructPageLines(items = []) {
 
     if (currentY !== null && y !== null && Math.abs(y - currentY) > 2.5) {
       if (currentLine.length > 0) {
-        currentLine.sort((a, b) => a.x - b.x);
-        lines.push(currentLine.map((t) => t.str).join(' ').replace(/[ \t]+/g, ' ').trim());
+        lines.push(joinLinePieces(currentLine));
         currentLine = [];
       }
     }
     currentY = y ?? currentY;
-    currentLine.push({ x, str });
+    const size = Array.isArray(item.transform) ? Math.hypot(item.transform[2], item.transform[3]) : 0;
+    currentLine.push({ x, str, size, width: item.width || 0 });
   }
 
   if (currentLine.length > 0) {
-    currentLine.sort((a, b) => a.x - b.x);
-    lines.push(currentLine.map((t) => t.str).join(' ').replace(/[ \t]+/g, ' ').trim());
+    lines.push(joinLinePieces(currentLine));
   }
 
   return normalizePdfArtifacts(lines.filter(Boolean).join('\n'));

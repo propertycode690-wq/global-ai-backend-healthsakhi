@@ -18,6 +18,7 @@ import {
   getDocumentFileLocation,
   VALID_APPROVAL_STATUSES,
 } from '../services/documentStore.js';
+import { summarizeHealthCards } from '../services/healthCardsService.js';
 import { storeOriginalFile, readStoredFile } from '../services/storageService.js';
 import { requireAdminAccess } from '../middleware/realAuthMiddleware.js';
 
@@ -100,7 +101,7 @@ router.post('/upload', upload.single('file'), async (req, res) => {
       return res.status(400).json({ success: false, error: 'Primary Medical Category is required.' });
     }
     const [inactiveMatch] = await pool.query(
-      'SELECT id FROM clinical_categories WHERE (name = ? OR slug = ?) AND is_active = 0 LIMIT 1',
+      'SELECT id FROM clinical_categories WHERE (title = ? OR id = ?) AND is_active = 0 LIMIT 1',
       [category, category]
     ).catch(() => [[]]);
     if (inactiveMatch.length > 0) {
@@ -211,6 +212,7 @@ router.post('/upload', upload.single('file'), async (req, res) => {
         pageCount: extractedPages.length || null,
         chunksCount: saveResult.chunksStored || chunks.length,
         cardsDetected: saveResult.cardsDetected,
+        questionCards: summarizeHealthCards(extractedText),
         isDuplicateContent: saveResult.isDuplicateContent,
         storagePersistent: storedFile.persistent,
         approvalStatus: 'pending_review',
@@ -254,7 +256,8 @@ router.patch('/:id/approval', async (req, res) => {
       return res.status(404).json({ success: false, error: 'Document not found.' });
     }
 
-    return res.json({ success: true, document: updated });
+    const { questionCards, ...document } = updated;
+    return res.json({ success: true, document, questionCards });
   } catch (error) {
     return res.status(400).json({ success: false, error: error.message });
   }
@@ -384,7 +387,11 @@ router.post('/:id/replace-file', upload.single('file'), async (req, res) => {
     if (!updated) {
       return res.status(404).json({ success: false, error: 'Document not found.' });
     }
-    return res.json({ success: true, document: updated });
+    return res.json({
+      success: true,
+      document: updated,
+      questionCards: summarizeHealthCards(extracted.text),
+    });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message || 'Failed to replace document file.' });
   }

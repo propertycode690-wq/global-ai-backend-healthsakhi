@@ -165,7 +165,73 @@ function mapCategoryRow(row) {
     isMain: Boolean(row.is_main),
     sortOrder: Number(row.sort_order || 0),
     isActive: Boolean(row.is_active),
+    // null until scripts/migrate_category_tiles.js has been applied
+    section: row.section ?? null,
+    imageUrl: row.image_url || '',
   };
+}
+
+const SECTIONS = ['life-stage', 'library'];
+const MAX_IMAGE_BYTES = 1024 * 1024;
+const IMAGE_SIGNATURES = {
+  'image/jpeg': (b) => b.subarray(0, 3).toString('hex') === 'ffd8ff',
+  'image/png': (b) => b.subarray(0, 8).toString('hex') === '89504e470d0a1a0a',
+  'image/webp': (b) => b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WEBP',
+};
+
+class CategoryInputError extends Error {
+  constructor(message, status = 400) {
+    super(message);
+    this.status = status;
+  }
+}
+
+const sendError = (res, error) =>
+  res.status(error.status || 500).json({ success: false, error: error.message });
+
+/** Reads the optional tile fields (section, imageData) from a request body. */
+async function readTileInput(body) {
+  if (body?.section === undefined && body?.imageData === undefined) return {};
+  const [columns] = await pool.query("SHOW COLUMNS FROM clinical_categories LIKE 'section'");
+  if (columns.length === 0) {
+    throw new CategoryInputError('Landing page tiles are not set up in this database yet. Run: node scripts/migrate_category_tiles.js --apply', 503);
+  }
+  if (body.section !== undefined && !SECTIONS.includes(body.section)) {
+    throw new CategoryInputError('Unknown category section.');
+  }
+  if (body.imageData === undefined) return { section: body.section };
+
+  const [, mime, base64] = String(body.imageData).match(/^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/) || [];
+  const data = Buffer.from(base64 || '', 'base64');
+  if (!mime || !IMAGE_SIGNATURES[mime](data)) {
+    throw new CategoryInputError('Photo must be a JPG, PNG or WebP image.');
+  }
+  if (data.length > MAX_IMAGE_BYTES) {
+    throw new CategoryInputError('Photo is too large (maximum 1 MB).');
+  }
+  return { section: body.section, image: { mime, data } };
+}
+
+/** Documents are linked to a category by its title, so titles must stay unique. */
+async function assertTitleAvailable(title, ownId = '') {
+  if (title.length > 100) throw new CategoryInputError('Category title can have at most 100 characters.');
+  const [taken] = await pool.query('SELECT id FROM clinical_categories WHERE title = ? AND id <> ? LIMIT 1', [title, ownId]);
+  if (taken.length > 0) throw new CategoryInputError('A category with this title already exists.', 409);
+}
+
+async function saveTileInput(id, { section, image }) {
+  if (section) await pool.query('UPDATE clinical_categories SET section = ? WHERE id = ?', [section, id]);
+  if (image) {
+    await pool.query(
+      'INSERT INTO category_images (category_id, mime_type, data) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE mime_type = VALUES(mime_type), data = VALUES(data)',
+      [id, image.mime, image.data]
+    );
+    // The changing "v" makes browsers fetch the new photo after a replacement
+    await pool.query('UPDATE clinical_categories SET image_url = ? WHERE id = ?', [
+      `/api/categories/${encodeURIComponent(id)}/image?v=${Date.now()}`,
+      id,
+    ]);
+  }
 }
 
 export const categoriesRouter = express.Router();
@@ -185,7 +251,26 @@ categoriesRouter.get('/', async (req, res) => {
     );
     return res.json({ success: true, categories: rows.map(mapCategoryRow) });
   } catch (error) {
-    return res.status(500).json({ success: false, error: error.message });
+    return sendError(res, error);
+  }
+});
+
+/**
+ * GET /api/categories/:id/image
+ * Public: tile photo uploaded by an admin.
+ */
+categoriesRouter.get('/:id/image', async (req, res) => {
+  try {
+    const [[image]] = await pool.query('SELECT mime_type, data FROM category_images WHERE category_id = ?', [req.params.id]);
+    if (!image) return res.status(404).json({ success: false, error: 'Photo not found.' });
+    res.set({
+      'Content-Type': image.mime_type,
+      'Cache-Control': 'public, max-age=31536000, immutable',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    return res.send(image.data);
+  } catch (error) {
+    return sendError(res, error);
   }
 });
 
@@ -199,8 +284,10 @@ categoriesRouter.post('/', requireAdminAccess, async (req, res) => {
     if (!title) {
       return res.status(400).json({ success: false, error: 'Category title is required.' });
     }
+    await assertTitleAvailable(title);
+    const tileInput = await readTileInput(req.body);
     const rawId = String(req.body?.id || '').trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-');
-    const id = rawId || `${title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')}-${crypto.randomBytes(2).toString('hex')}`;
+    const id = rawId || `${title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 50) || 'category'}-${crypto.randomBytes(2).toString('hex')}`;
     const badge = String(req.body?.badge || 'Clinical Guide').trim().slice(0, 100);
     const description = String(req.body?.desc || req.body?.description || '').trim();
     const tags = Array.isArray(req.body?.tags)
@@ -216,10 +303,11 @@ categoriesRouter.post('/', requireAdminAccess, async (req, res) => {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`,
       [id, title, badge, description, JSON.stringify(tags), JSON.stringify(subItems), isMain, sortOrder]
     );
+    await saveTileInput(id, tileInput);
     const [[created]] = await pool.query('SELECT * FROM clinical_categories WHERE id = ?', [id]);
     return res.status(201).json({ success: true, category: mapCategoryRow(created) });
   } catch (error) {
-    return res.status(500).json({ success: false, error: error.message });
+    return sendError(res, error);
   }
 });
 
@@ -238,6 +326,8 @@ categoriesRouter.patch('/:id', requireAdminAccess, async (req, res) => {
     if (!nextTitle) {
       return res.status(400).json({ success: false, error: 'Category title cannot be empty.' });
     }
+    if (nextTitle !== existing.title) await assertTitleAvailable(nextTitle, existing.id);
+    const tileInput = await readTileInput(req.body);
     const nextBadge = req.body?.badge !== undefined ? String(req.body.badge).trim() : existing.badge;
     const nextDesc = (req.body?.desc ?? req.body?.description) !== undefined
       ? String(req.body.desc ?? req.body.description).trim()
@@ -260,10 +350,14 @@ categoriesRouter.patch('/:id', requireAdminAccess, async (req, res) => {
        WHERE id = ?`,
       [nextTitle, nextBadge, nextDesc, nextTags, nextSubItems, nextIsMain, nextSortOrder, nextIsActive, req.params.id]
     );
+    if (nextTitle !== existing.title) {
+      await pool.query('UPDATE documents SET category = ? WHERE category = ?', [nextTitle, existing.title]);
+    }
+    await saveTileInput(existing.id, tileInput);
     const [[updated]] = await pool.query('SELECT * FROM clinical_categories WHERE id = ?', [req.params.id]);
     return res.json({ success: true, category: mapCategoryRow(updated) });
   } catch (error) {
-    return res.status(500).json({ success: false, error: error.message });
+    return sendError(res, error);
   }
 });
 
@@ -277,8 +371,13 @@ categoriesRouter.delete('/:id', requireAdminAccess, async (req, res) => {
     if (result.affectedRows === 0) {
       return res.status(404).json({ success: false, error: 'Category not found.' });
     }
+    // category_images exists only after the tile migration
+    const [imageTable] = await pool.query("SHOW TABLES LIKE 'category_images'");
+    if (imageTable.length > 0) {
+      await pool.query('DELETE FROM category_images WHERE category_id = ?', [req.params.id]);
+    }
     return res.json({ success: true, deletedId: req.params.id });
   } catch (error) {
-    return res.status(500).json({ success: false, error: error.message });
+    return sendError(res, error);
   }
 });
