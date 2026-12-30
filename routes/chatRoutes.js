@@ -9,6 +9,8 @@ import { retrieveGroundedContext } from '../services/documentStore.js';
 import { extractConversationState, buildConversationGuidancePrompt } from '../services/conversationState.js';
 import { extractTextFromPDF, extractTextWithOcrIfNeeded } from '../services/pdfService.js';
 import { getAdminSettings } from './platformRoutes.js';
+import { matchesPublishedEmergency } from '../services/settingsService.js';
+import { reportAiHealth } from '../services/activityService.js';
 import { pool } from '../config/db.js';
 
 const router = express.Router();
@@ -55,10 +57,11 @@ const EMERGENCY_TRIGGERS = [
   'self-harm',
 ];
 
-function detectEmergency(text) {
+/** Built-in warning signs are always on; keywords an admin published in Emergency Rules add to them. */
+function detectEmergency(text, adminSettings) {
   if (!text) return false;
   const q = text.toLowerCase();
-  return EMERGENCY_TRIGGERS.some(trigger => q.includes(trigger));
+  return EMERGENCY_TRIGGERS.some(trigger => q.includes(trigger)) || matchesPublishedEmergency(text, adminSettings);
 }
 
 const STRICT_DOCUMENT_SYSTEM_PROMPT = `You are Dr. Pratap Madhukar, an experienced, compassionate family physician with 38 years of clinical practice, personally consulting with a patient in your clinic.
@@ -126,7 +129,8 @@ router.post('/chat', async (req, res) => {
     }
 
     const trimmedMsg = message.trim();
-    const isEmergency = detectEmergency(trimmedMsg);
+    const adminSettings = await getAdminSettings();
+    const isEmergency = detectEmergency(trimmedMsg, adminSettings);
 
     // Assemble safe history
     const safeHistory = Array.isArray(history)
@@ -139,7 +143,6 @@ router.post('/chat', async (req, res) => {
     const conversationState = extractConversationState(trimmedMsg, safeHistory);
 
     // 1. Retrieve ONLY approved, extracted, relevant chunks from database (no legacy FAQ bypass)
-    const adminSettings = await getAdminSettings();
     const configuredTopK = Number(adminSettings?.retrievalSettings?.topKChunks);
     const topK = Number.isFinite(configuredTopK) && configuredTopK >= 1 && configuredTopK <= 20 ? configuredTopK : 5;
 
@@ -251,11 +254,13 @@ router.post('/chat', async (req, res) => {
     ];
 
     // 4. Call centralized OpenAI service
+    const aiStartedAt = Date.now();
     const aiResponse = await callOpenAI({
       messages,
       module: 'chat',
       userId,
     });
+    reportAiHealth({ failed: !aiResponse.success, ms: Date.now() - aiStartedAt });
 
     if (!aiResponse.success) {
       const errMsg = aiResponse.error || 'AI provider failed to generate response.';
@@ -285,6 +290,9 @@ router.post('/chat', async (req, res) => {
         console.warn('[Chat Route] Could not parse AI JSON block:', parseErr.message);
       }
     }
+
+    // The model may not lower the urgency of a message that contains an emergency sign
+    if (isEmergency) metadata.urgency = 'RED';
 
     // Validate that any CARD-XXX cited in cleanReply actually exists in retrieved sourceDetails
     const validCardIds = new Set((retrieval.sourceDetails || []).map((s) => s.cardId).filter(Boolean));
@@ -459,7 +467,8 @@ router.post('/chat/attachment', chatAttachmentUpload.single('file'), async (req,
     }
 
     let cleanReply = aiResponse.reply || '';
-    let metadata = { answered_from_pdf: true, urgency: detectEmergency(message) ? 'RED' : 'GREEN' };
+    const isEmergency = detectEmergency(message, adminSettings);
+    let metadata = { answered_from_pdf: true, urgency: 'GREEN' };
     const jsonMatch = cleanReply.match(/```json\n([\s\S]*?)\n```/);
     if (jsonMatch?.[1]) {
       try {
@@ -473,7 +482,7 @@ router.post('/chat/attachment', chatAttachmentUpload.single('file'), async (req,
       replyText: cleanReply,
       reply: cleanReply,
       sources: retrieval.sources || [],
-      urgency: metadata.urgency || 'GREEN',
+      urgency: isEmergency ? 'RED' : metadata.urgency || 'GREEN',
       attachmentName: req.file.originalname,
     });
   } catch (error) {

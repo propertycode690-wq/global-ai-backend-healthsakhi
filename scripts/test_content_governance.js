@@ -84,7 +84,7 @@ test('POST /api/documents/:id/rollback requires confirm: true and targetVersionI
   }
 });
 
-test('Real MariaDB: independent EN/HI/MR approvals, version history, and transactional rollback', async () => {
+test('Real MariaDB: independent EN/HI/MR approvals, version history, and rollback', async () => {
   const { server, base } = await startTestApp();
   const docId = `doc-gov-${Date.now()}`;
   const v1Id = `ver-1-${Date.now()}`;
@@ -128,7 +128,7 @@ test('Real MariaDB: independent EN/HI/MR approvals, version history, and transac
     });
     assert.equal(crossRes.status, 404);
 
-    // Transactional rollback creates v3 (1.0-rb) and resets language approvals
+    // Rollback creates version 3.0 and resets language approvals
     const rbRes = await fetch(`${base}/api/documents/${docId}/rollback`, {
       method: 'POST',
       headers: adminHeaders,
@@ -136,11 +136,11 @@ test('Real MariaDB: independent EN/HI/MR approvals, version history, and transac
     });
     assert.equal(rbRes.status, 200);
     const rbJson = await rbRes.json();
-    assert.equal(rbJson.versionNumber, '1.0-rb');
+    assert.equal(rbJson.versionNumber, '3.0');
     assert.equal(rbJson.approvalsReset, true);
 
     const [[afterRb]] = await pool.query('SELECT content_version, en_approved, hi_approved, mr_approved FROM documents WHERE id = ?', [docId]);
-    assert.equal(afterRb.content_version, '1.0-rb');
+    assert.equal(afterRb.content_version, '3.0');
     assert.equal(afterRb.en_approved, 0);
   } finally {
     await pool.query('DELETE FROM document_versions WHERE document_id = ?', [docId]).catch(() => {});

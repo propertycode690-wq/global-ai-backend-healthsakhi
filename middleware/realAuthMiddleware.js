@@ -86,6 +86,18 @@ export async function requireRealAdmin(req, res, next) {
   });
 }
 
+/** True when the request carries a valid admin session. For choosing behaviour, not for protecting a route. */
+export function isAdminRequest(req) {
+  const secret = getValidatedJwtSecret();
+  const header = req.headers.authorization || '';
+  if (!secret || !header.startsWith('Bearer ')) return false;
+  try {
+    return verifyJwt(header.slice(7).trim(), secret).role === 'admin';
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Reversible Admin API protection for /api/documents/* and /api/config/*:
  * - If REAL_AUTH_JWT_SECRET is configured, enforces strict requireRealAdmin.

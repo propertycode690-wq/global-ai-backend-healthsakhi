@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { pool } from '../config/db.js';
 import { summarizeHealthCards } from './healthCardsService.js';
 import { parseClinicalCards } from './clinicalCardParser.js';
+import { chunkingOptions, readSavedSettings } from './settingsService.js';
 import { cosineSimilarity, generateEmbedding, getEmbeddingConfig, isEmbeddingConfigured } from './embeddingService.js';
 
 const STOPWORDS = new Set([
@@ -298,6 +299,7 @@ export async function saveDocument({
     : (tags && String(tags).trim() ? String(tags).trim() : null);
   const cleanDescription = description && String(description).trim() ? String(description).trim() : null;
   const contentSha256 = sha256(extractedText || '');
+  const chunking = chunkingOptions(await readSavedSettings());
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
@@ -365,6 +367,7 @@ export async function saveDocument({
         sourceDocument: fileName || title,
         documentId: id,
         category,
+        chunking,
       });
 
       for (const p of pages) {
@@ -551,6 +554,7 @@ export async function updateDocumentApproval({ id, newStatus, changedBy = 'admin
  * into normalized chunks and clinical cards. Resets approval_status to pending_review.
  */
 export async function reprocessDocument({ id, changedBy = 'admin', allowApprovedOverwrite = false }) {
+  const chunking = chunkingOptions(await readSavedSettings());
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
@@ -582,6 +586,7 @@ export async function reprocessDocument({ id, changedBy = 'admin', allowApproved
       sourceDocument: doc.file_name || doc.title,
       documentId: id,
       category: doc.category,
+      chunking,
     });
 
     await conn.query('DELETE FROM clinical_cards WHERE document_id = ?', [id]).catch(ignoreOnlyMissingTable);
@@ -743,6 +748,83 @@ export async function updateDocumentMetadata(id, { title, category, sourceType }
 /**
  * Replace the source file on an existing document and rebuild its pages, chunks, and cards.
  */
+/** Pages from the [Page N] markers that a PDF's stored text carries. */
+function pagesFromText(text) {
+  const parts = String(text || '').split(/^\[Page (\d+)\]$/m);
+  const pages = [];
+  for (let i = 1; i < parts.length; i += 2) pages.push({ pageNumber: Number(parts[i]), text: parts[i + 1].trim() });
+  return pages;
+}
+
+async function insertVersion(conn, { documentId, number, file, text, createdBy, createdAt = null, rollbackFrom = null }) {
+  await conn.query(
+    `INSERT INTO document_versions
+       (id, document_id, version_number, content_snapshot, file_name, file_path, file_size, storage_provider, storage_key, created_by, rollback_from_version, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, NOW()))`,
+    [
+      `ver-${crypto.randomUUID()}`, documentId, number, text, file.fileName, file.filePath, file.fileSize,
+      file.storageProvider, file.storageKey, createdBy, rollbackFrom, createdAt,
+    ]
+  );
+}
+
+/**
+ * Keeps the text that is about to be replaced and gives the new text the next number.
+ * Every language must be reviewed again, because the content is different.
+ */
+async function recordNewVersion(conn, { id, file, text, changedBy, rollbackFrom }) {
+  const [[doc]] = await conn.query('SELECT * FROM documents WHERE id = ?', [id]);
+  if (doc.content_version === undefined) return null; // migrate_content_governance.js has not run
+  const [versions] = await conn.query('SELECT version_number FROM document_versions WHERE document_id = ?', [id]);
+  const current = doc.content_version || '1.0';
+  if (!versions.some((v) => v.version_number === current)) {
+    await insertVersion(conn, {
+      documentId: id,
+      number: current,
+      text: doc.extracted_text,
+      file: {
+        fileName: doc.file_name, filePath: doc.file_path, fileSize: doc.file_size,
+        storageProvider: doc.storage_provider, storageKey: doc.storage_key,
+      },
+      createdBy: doc.approved_by || 'admin',
+      createdAt: doc.created_at,
+    });
+  }
+  const highest = Math.max(...[current, ...versions.map((v) => v.version_number)].map((v) => Number.parseInt(v, 10) || 1));
+  const number = `${highest + 1}.0`;
+  await insertVersion(conn, { documentId: id, number, file, text, createdBy: changedBy, rollbackFrom });
+  await conn.query(
+    `UPDATE documents
+     SET content_version = ?, en_approved = 0, hi_approved = 0, mr_approved = 0, gu_approved = 0, bn_approved = 0, ar_approved = 0
+     WHERE id = ?`,
+    [number, id]
+  );
+  return number;
+}
+
+/** Brings back the text and file of an older version. The older versions all stay in the history. */
+export async function rollbackDocument({ id, versionId, changedBy }) {
+  const [[version]] = await pool.query('SELECT * FROM document_versions WHERE id = ? AND document_id = ? LIMIT 1', [versionId, id]);
+  if (!version) return null;
+  if (!String(version.content_snapshot || '').trim()) throw new Error('This version has no saved text to bring back.');
+  const [[doc]] = await pool.query('SELECT * FROM documents WHERE id = ?', [id]);
+  if (!doc) return null;
+  // Versions saved before file details were kept fall back to the current file
+  const source = version.file_name ? version : doc;
+  return replaceDocumentFile({
+    id,
+    fileName: source.file_name,
+    filePath: source.file_path,
+    fileSize: source.file_size,
+    extractedText: version.content_snapshot,
+    pages: pagesFromText(version.content_snapshot),
+    storageProvider: source.storage_provider,
+    storageKey: source.storage_key,
+    changedBy,
+    rollbackFrom: version.version_number,
+  });
+}
+
 export async function replaceDocumentFile({
   id,
   fileName,
@@ -753,8 +835,11 @@ export async function replaceDocumentFile({
   chunksCount = 0,
   storageProvider = 'local-ephemeral',
   storageKey = null,
+  changedBy = 'admin',
+  rollbackFrom = null,
 }) {
   const contentSha256 = sha256(extractedText || '');
+  const chunking = chunkingOptions(await readSavedSettings());
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
@@ -772,8 +857,16 @@ export async function replaceDocumentFile({
       sourceDocument: fileName || doc.title,
       documentId: id,
       category: doc.category,
+      chunking,
     });
     const finalChunksCount = parsed.chunks.length || chunksCount;
+    const versionNumber = await recordNewVersion(conn, {
+      id,
+      file: { fileName, filePath, fileSize, storageProvider, storageKey },
+      text: extractedText,
+      changedBy,
+      rollbackFrom,
+    });
 
     await conn.query(
       `UPDATE documents
@@ -859,6 +952,7 @@ export async function replaceDocumentFile({
       fileName,
       fileSize,
       chunksCount: finalChunksCount,
+      versionNumber,
       approval_status: 'pending_review',
       ingestion_status: 'extracted',
     };
@@ -881,6 +975,8 @@ export async function deleteDocumentById(id) {
     await conn.query('DELETE FROM clinical_cards WHERE document_id = ?', [id]).catch(ignoreOnlyMissingTable);
     await conn.query('DELETE FROM document_chunks WHERE document_id = ?', [id]).catch(ignoreOnlyMissingTable);
     await conn.query('DELETE FROM document_pages WHERE document_id = ?', [id]).catch(ignoreOnlyMissingTable);
+    await conn.query('DELETE FROM document_versions WHERE document_id = ?', [id]).catch(ignoreOnlyMissingTable);
+    await conn.query('DELETE FROM document_language_approvals WHERE document_id = ?', [id]).catch(ignoreOnlyMissingTable);
     const [result] = await conn.query('DELETE FROM documents WHERE id = ?', [id]);
     await conn.commit();
     return result.affectedRows > 0;
@@ -892,10 +988,27 @@ export async function deleteDocumentById(id) {
   }
 }
 
+/** Version and language approvals, which exist only after migrate_content_governance.js has run. */
+async function addGovernance(documents) {
+  try {
+    const [rows] = await pool.query(
+      `SELECT id, content_id, content_version, reviewer_name, last_reviewed_at,
+              en_approved, hi_approved, mr_approved, gu_approved, bn_approved, ar_approved FROM documents`
+    );
+    const byId = new Map(rows.map((row) => [row.id, row]));
+    return documents.map((doc) => ({ ...doc, ...byId.get(doc.id) }));
+  } catch (err) {
+    if (err?.code === 'ER_BAD_FIELD_ERROR') return documents;
+    throw err;
+  }
+}
+
 export async function getAllDocuments() {
   try {
     const [rows] = await pool.query(
-      `SELECT id, title, category, source_type, file_name, file_size, chunks_count, status,
+      `SELECT id, title, category, source_type, file_name, file_size,
+              (SELECT COUNT(*) FROM document_chunks dc WHERE dc.document_id = documents.id) AS chunks_count,
+              status,
               approval_status, ingestion_status, ingestion_error, language, tags, description,
               storage_provider, approved_by, approved_at, updated_at, created_at,
               (SELECT COUNT(*) FROM document_chunks dc WHERE dc.document_id = documents.id AND dc.embedding_json IS NOT NULL) AS embedded_chunks_count,
@@ -904,12 +1017,14 @@ export async function getAllDocuments() {
        FROM documents
        ORDER BY created_at DESC`
     );
-    return rows;
+    return addGovernance(rows);
   } catch (err) {
     // Graceful fallback if pre-migration Railway DB does not yet have approval_status / ingestion_status columns
     if (err?.code === 'ER_BAD_FIELD_ERROR' || String(err?.message || '').includes('Unknown column')) {
       const [rows] = await pool.query(
-        `SELECT id, title, category, source_type, file_name, file_size, chunks_count, status, created_at,
+        `SELECT id, title, category, source_type, file_name, file_size,
+              (SELECT COUNT(*) FROM document_chunks dc WHERE dc.document_id = documents.id) AS chunks_count,
+              status, created_at,
                 LEFT(extracted_text, 300) AS extracted_text_preview
          FROM documents
          ORDER BY created_at DESC`

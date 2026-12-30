@@ -1,7 +1,9 @@
 import express from 'express';
 import crypto from 'node:crypto';
 import { pool } from '../config/db.js';
-import { requireAdminAccess } from '../middleware/realAuthMiddleware.js';
+import { isAdminRequest, requireAdminAccess } from '../middleware/realAuthMiddleware.js';
+import { clearSettingsCache, getSettings, publicSiteConfig, readSavedSettings, settingsProblem } from '../services/settingsService.js';
+import { recordActivity } from '../services/activityService.js';
 
 let platformTablesReady = null;
 
@@ -170,18 +172,52 @@ settingsRouter.put('/', async (req, res) => {
     if (!settingsObj || typeof settingsObj !== 'object') {
       return res.status(400).json({ success: false, error: 'Valid settings object is required.' });
     }
+    const problem = settingsProblem(settingsObj);
+    if (problem) return res.status(400).json({ success: false, error: problem });
     const actor = req.realUser?.email || 'admin';
+    // Each admin screen sends only its own sections, so the others must be kept
+    const merged = { ...(await readSavedSettings()), ...settingsObj };
     await pool.query(
       `INSERT INTO admin_settings (id, settings_json, updated_by)
        VALUES (1, ?, ?)
        ON DUPLICATE KEY UPDATE settings_json = VALUES(settings_json), updated_by = VALUES(updated_by)`,
-      [JSON.stringify(settingsObj), actor]
+      [JSON.stringify(merged), actor]
     );
-    return res.json({ success: true, settings: settingsObj });
+    clearSettingsCache();
+    return res.json({ success: true, settings: merged });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });
   }
 });
+
+export const siteConfigRouter = express.Router();
+
+/** GET /api/site-config: name, default language, maintenance and emergency words for every visitor. */
+siteConfigRouter.get('/', async (_req, res) => {
+  try {
+    return res.json({ success: true, config: publicSiteConfig(await getSettings()) });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+/** While maintenance mode is on, visitors can read but not chat, register or save. Admins still can. */
+const PAUSED_IN_MAINTENANCE = /^\/(?:chat|portal|feedback|auth\/register|real-auth\/(?:register|google))(?:\/|$)/;
+
+export async function maintenanceGate(req, res, next) {
+  if (req.method === 'OPTIONS' || !PAUSED_IN_MAINTENANCE.test(req.path)) return next();
+  try {
+    const settings = await getSettings();
+    if (settings.systemLimits.maintenanceMode !== true || isAdminRequest(req)) return next();
+    return res.status(503).json({
+      success: false,
+      code: 'maintenance',
+      error: 'HealthSakhi is under maintenance. Please try again later. In an emergency call 108 or 112.',
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+}
 
 export const activitiesRouter = express.Router();
 activitiesRouter.use(requireAdminAccess);
@@ -216,11 +252,7 @@ activitiesRouter.post('/', async (req, res) => {
     if (!action || !target) {
       return res.status(400).json({ success: false, error: 'Action and target are required.' });
     }
-    const id = 'act-' + Date.now().toString(36) + '-' + crypto.randomBytes(2).toString('hex');
-    await pool.query(
-      'INSERT INTO admin_activities (id, action, target, category, status, actor) VALUES (?, ?, ?, ?, ?, ?)',
-      [id, action, target, category, status, actor]
-    );
+    const id = await recordActivity({ action, target, category, status, actor });
     return res.status(201).json({ success: true, id });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });

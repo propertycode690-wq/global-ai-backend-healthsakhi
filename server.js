@@ -11,7 +11,7 @@ import { requireAdminAccess } from './middleware/realAuthMiddleware.js';
 import { getValidatedJwtSecret } from './utils/realAuthUtils.js';
 import realAuthRoutes from './routes/realAuthRoutes.js';
 import { authRouter, usersRouter, ensureAppUsersTable } from './routes/authUsersRoutes.js';
-import { feedbackRouter, settingsRouter, activitiesRouter, ensurePlatformTables } from './routes/platformRoutes.js';
+import { feedbackRouter, settingsRouter, activitiesRouter, ensurePlatformTables, maintenanceGate, siteConfigRouter } from './routes/platformRoutes.js';
 import { portalRouter, ensurePortalTables } from './routes/portalRoutes.js';
 import { categoriesRouter, ensureClinicalCategoriesTable } from './routes/categoriesRoutes.js';
 import { healthCardsRouter } from './routes/healthCardsRoutes.js';
@@ -53,6 +53,8 @@ app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 
 // API Routes
+app.use('/api', maintenanceGate);
+app.use('/api/site-config', siteConfigRouter);
 app.use('/api/real-auth', realAuthRoutes);
 app.use('/api/auth', authRouter);
 app.use('/api/users', requireAdminAccess, usersRouter);

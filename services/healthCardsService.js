@@ -155,13 +155,27 @@ export function approvedTranslations(entries) {
   return new Map(entries.filter((e) => e.approved === true).map((e) => [e.sourceHash, e.hi]));
 }
 
-const HINDI = approvedTranslations(
-  JSON.parse(fs.readFileSync(new URL('../data/health_cards_hi.json', import.meta.url), 'utf8'))
-);
+const HINDI_ENTRIES = JSON.parse(fs.readFileSync(new URL('../data/health_cards_hi.json', import.meta.url), 'utf8'));
+const HINDI = approvedTranslations(HINDI_ENTRIES);
+const ALL_HINDI = new Map(HINDI_ENTRIES.map((e) => [e.sourceHash, e.hi]));
+
+/**
+ * The cards of a document that have a Hindi translation, for the admin to read before
+ * approving. isLive: already approved one by one in the data file.
+ */
+export function hindiCards(rawText) {
+  const cards = parseHealthCards(rawText);
+  const translated = cards
+    .map((card) => ({ card, hash: cardTextHash(card) }))
+    .filter(({ hash }) => ALL_HINDI.has(hash))
+    .map(({ card, hash }) => ({ number: card.number, title: card.title, hi: ALL_HINDI.get(hash), isLive: HINDI.has(hash) }));
+  return { total: cards.length, translated };
+}
 
 /**
  * Documents must be ordered newest first: the first copy of a card wins.
  * categoryTitle is what the admin picks when uploading (documents.category).
+ * A document whose Hindi was approved in Language Approvals (hi_approved) shows all its Hindi.
  */
 export function buildCategoryCards(categoryId, documents, categoryTitle = null, hindi = HINDI) {
   const pageGroups = CATEGORY_GROUPS.get(categoryId) || [];
@@ -179,7 +193,7 @@ export function buildCategoryCards(categoryId, documents, categoryTitle = null, 
       const count = (idCounts.get(card.number) || 0) + 1;
       idCounts.set(card.number, count);
       const { population, number, ...content } = card;
-      const hi = hindi.get(cardTextHash(card));
+      const hi = (doc.hi_approved ? ALL_HINDI : hindi).get(cardTextHash(card));
       cards.push({ id: `CARD-${number}${count > 1 ? `-${count}` : ''}`, group: group.id, ...content, ...(hi && { hi }) });
     }
   }
@@ -200,16 +214,24 @@ const CARD_DOCUMENTS = `FROM documents
 
 let cached = { version: null, documents: [] };
 
+/** Before migrate_content_governance.js has run there is no hi_approved, so no Hindi was approved. */
+function selectWithHindiApproval(columns) {
+  return pool.query(`SELECT ${columns}, hi_approved ${CARD_DOCUMENTS}`).catch((err) => {
+    if (err?.code !== 'ER_BAD_FIELD_ERROR') throw err;
+    return pool.query(`SELECT ${columns} ${CARD_DOCUMENTS}`);
+  });
+}
+
 /**
  * The full text of these documents is large, so it is kept in memory. Every call still asks
  * the database for a small fingerprint of the approved documents, so an approval, archive,
  * edit or delete shows up on the next request, even when another server made the change.
  */
 export async function loadCardDocuments() {
-  const [rows] = await pool.query(`SELECT id, category, MD5(extracted_text) AS text_hash ${CARD_DOCUMENTS}`);
+  const [rows] = await selectWithHindiApproval('id, category, MD5(extracted_text) AS text_hash');
   const version = JSON.stringify(rows);
   if (cached.version !== version) {
-    const [documents] = await pool.query(`SELECT category, extracted_text ${CARD_DOCUMENTS}`);
+    const [documents] = await selectWithHindiApproval('category, extracted_text');
     cached = { version, documents };
     return documents;
   }

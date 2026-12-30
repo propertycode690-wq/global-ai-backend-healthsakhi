@@ -2,10 +2,25 @@ import express from 'express';
 import crypto from 'node:crypto';
 import { pool } from '../config/db.js';
 import { getValidatedJwtSecret, signJwt, verifyJwt } from '../utils/realAuthUtils.js';
+import { requireRealAdmin } from '../middleware/realAuthMiddleware.js';
+import { getSettings, passwordProblem } from '../services/settingsService.js';
+import { recordActivityInBackground } from '../services/activityService.js';
+import {
+  checkAdminSignIn, disableTwoFactor, enableTwoFactor, forgetAdminSecurity, isTwoFactorOn, recordPasswordChange, startTwoFactor,
+} from '../services/adminSecurityService.js';
 
-function issueSessionTokenIfConfigured(user) {
+const MAX_SESSION_SECONDS = 60 * 60 * 12;
+
+/**
+ * An admin session ends after the idle time chosen in Settings: the panel asks for a fresh
+ * token while the admin is working (POST /refresh), up to 12 hours from signing in.
+ */
+function issueSessionTokenIfConfigured(user, settings, startedAt = Math.floor(Date.now() / 1000)) {
   const secret = getValidatedJwtSecret();
   if (!secret) return null;
+  const left = startedAt + MAX_SESSION_SECONDS - Math.floor(Date.now() / 1000);
+  const lifetime = user.role === 'admin' ? Math.min(left, settings.security.sessionTimeoutMins * 60) : MAX_SESSION_SECONDS;
+  if (lifetime <= 0) return null;
   return signJwt(
     {
       sub: user.email,
@@ -13,9 +28,10 @@ function issueSessionTokenIfConfigured(user) {
       name: user.name,
       role: user.role,
       userId: user.id,
+      startedAt,
     },
     secret,
-    60 * 60 * 12
+    lifetime
   );
 }
 
@@ -91,6 +107,16 @@ function verifyPassword(password, storedHash) {
   return crypto.timingSafeEqual(derived, expected);
 }
 
+async function savePassword(userId, password) {
+  await pool.query('UPDATE app_users SET password_hash = ? WHERE id = ?', [hashPassword(password), userId]);
+  await recordPasswordChange(userId);
+}
+
+/** A random password that satisfies every rule an admin can switch on. */
+function createTemporaryPassword() {
+  return `${crypto.randomBytes(9).toString('base64url')}Aa7!`;
+}
+
 function normalizeRole(role) {
   return String(role || '').trim().toLowerCase() === 'admin' ? 'Admin' : 'User';
 }
@@ -163,6 +189,18 @@ authRouter.post('/login', async (req, res) => {
       return res.status(403).json({ success: false, error: 'Admin access required for this account.' });
     }
 
+    const settings = await getSettings();
+    if (userRow.role === 'Admin') {
+      const missing = await checkAdminSignIn({
+        user: userRow,
+        body: req.body,
+        settings,
+        isSamePassword: (value) => verifyPassword(value, userRow.password_hash),
+        savePassword: (value) => savePassword(userRow.id, value),
+      });
+      if (missing) return res.status(401).json({ success: false, ...missing });
+    }
+
     await pool.query('UPDATE app_users SET last_login = NOW() WHERE id = ?', [userRow.id]).catch(() => {});
 
     const userPayload = {
@@ -174,7 +212,7 @@ authRouter.post('/login', async (req, res) => {
     return res.json({
       success: true,
       user: userPayload,
-      token: issueSessionTokenIfConfigured(userPayload),
+      token: issueSessionTokenIfConfigured(userPayload, settings),
     });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });
@@ -198,9 +236,9 @@ authRouter.post('/register', async (req, res) => {
     if (!cleanName || !cleanEmail || !cleanPass) {
       return res.status(400).json({ success: false, error: 'All fields are required.' });
     }
-    if (cleanPass.length < 6) {
-      return res.status(400).json({ success: false, error: 'Password must be at least 6 characters.' });
-    }
+    const settings = await getSettings();
+    const problem = passwordProblem(cleanPass, settings);
+    if (problem) return res.status(400).json({ success: false, error: problem });
     if (cleanEmail === 'admin@gmail.com' || cleanEmail === 'user@gmail.com') {
       return res.status(409).json({ success: false, error: 'An account with this email already exists.' });
     }
@@ -219,11 +257,13 @@ authRouter.post('/register', async (req, res) => {
       [id, cleanName, cleanEmail, passwordHash, 'User', 'Active', avatar]
     );
 
+    recordActivityInBackground({ action: 'New User Registered', target: `${cleanName} (${cleanEmail})`, category: 'User Registration' });
+
     const userPayload = { id, name: cleanName, email: cleanEmail, role: 'user' };
     return res.status(201).json({
       success: true,
       user: userPayload,
-      token: issueSessionTokenIfConfigured(userPayload),
+      token: issueSessionTokenIfConfigured(userPayload, settings),
     });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });
@@ -241,7 +281,7 @@ authRouter.post('/change-password', async (req, res) => {
       return res.status(429).json({ success: false, error: 'Too many password change attempts. Please wait a minute.' });
     }
     await ensureAppUsersTable();
-    const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
+    let cleanEmail = String(req.body?.email || '').trim().toLowerCase();
     const currentPassword = String(req.body?.currentPassword || '');
     const newPassword = String(req.body?.newPassword || '');
 
@@ -257,6 +297,7 @@ authRouter.post('/change-password', async (req, res) => {
         if (!tokenEmail || (cleanEmail && tokenEmail !== cleanEmail)) {
           return res.status(403).json({ success: false, error: 'You can only change your own account password.' });
         }
+        cleanEmail = tokenEmail;
       } catch (err) {
         return res.status(401).json({ success: false, error: err.message || 'Invalid or expired token.' });
       }
@@ -265,9 +306,8 @@ authRouter.post('/change-password', async (req, res) => {
     if (!cleanEmail || !currentPassword || !newPassword) {
       return res.status(400).json({ success: false, error: 'Email, current password, and new password are required.' });
     }
-    if (newPassword.length < 6) {
-      return res.status(400).json({ success: false, error: 'New password must be at least 6 characters.' });
-    }
+    const problem = passwordProblem(newPassword, await getSettings());
+    if (problem) return res.status(400).json({ success: false, error: problem });
 
     const [rows] = await pool.query('SELECT id, password_hash FROM app_users WHERE email = ? LIMIT 1', [cleanEmail]);
     if (rows.length === 0) {
@@ -277,8 +317,7 @@ authRouter.post('/change-password', async (req, res) => {
       return res.status(401).json({ success: false, error: 'Current password is incorrect.' });
     }
 
-    const nextHash = hashPassword(newPassword);
-    await pool.query('UPDATE app_users SET password_hash = ? WHERE id = ?', [nextHash, rows[0].id]);
+    await savePassword(rows[0].id, newPassword);
     return res.json({ success: true, message: 'Password updated successfully.' });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });
@@ -314,6 +353,78 @@ authRouter.get('/me', async (req, res) => {
   }
 });
 
+/** The admin's own row, read again so that a removed or paused account cannot continue. */
+async function readActiveAdmin(req) {
+  const [rows] = await pool.query(
+    "SELECT id, name, email FROM app_users WHERE id = ? AND role = 'Admin' AND status = 'Active' LIMIT 1",
+    [req.realUser.id]
+  );
+  return rows[0] ? { ...rows[0], role: 'admin' } : null;
+}
+
+/** Wraps the signed-in admin's own account actions below. */
+const adminAction = (handler) => [requireRealAdmin, async (req, res) => {
+  try {
+    if (!checkAuthRateLimit(`self:${req.ip}`)) {
+      return res.status(429).json({ success: false, error: 'Too many attempts. Please wait a minute.' });
+    }
+    await ensureAppUsersTable();
+    const admin = await readActiveAdmin(req);
+    if (!admin) return res.status(403).json({ success: false, error: 'This admin account is not active.' });
+    return await handler(req, res, admin);
+  } catch (error) {
+    if (error?.code === 'ER_NO_SUCH_TABLE') {
+      return res.status(503).json({ success: false, error: 'governance_migration_pending' });
+    }
+    return res.status(500).json({ success: false, error: error.message });
+  }
+}];
+
+const sessionStart = (req) => {
+  const payload = verifyJwt(req.headers.authorization.slice(7).trim(), getValidatedJwtSecret());
+  return payload.startedAt || payload.iat;
+};
+
+/** POST /api/auth/refresh: continues the session of an admin who is still working. */
+authRouter.post('/refresh', ...adminAction(async (req, res, admin) => {
+  const token = issueSessionTokenIfConfigured(admin, await getSettings(), sessionStart(req));
+  if (!token) return res.status(401).json({ success: false, error: 'Please sign in again.' });
+  return res.json({ success: true, token });
+}));
+
+/** PATCH /api/auth/profile: the admin's own display name. */
+authRouter.patch('/profile', ...adminAction(async (req, res, admin) => {
+  const name = String(req.body?.name || '').trim();
+  if (!name || name.length > 150) return res.status(400).json({ success: false, error: 'Please enter your name.' });
+  const avatar = name.split(/\s+/).map((n) => n[0]).join('').slice(0, 2).toUpperCase();
+  await pool.query('UPDATE app_users SET name = ?, avatar = ? WHERE id = ?', [name, avatar, admin.id]);
+  const user = { ...admin, name };
+  return res.json({ success: true, user, token: issueSessionTokenIfConfigured(user, await getSettings(), sessionStart(req)) });
+}));
+
+authRouter.get('/2fa', ...adminAction(async (_req, res, admin) => res.json({ success: true, enabled: await isTwoFactorOn(admin.id) })));
+
+authRouter.post('/2fa/setup', ...adminAction(async (_req, res, admin) => {
+  const secret = await startTwoFactor(admin.id);
+  if (!secret) return res.status(409).json({ success: false, error: 'Two-factor authentication is already on.' });
+  const { appName } = (await getSettings()).general;
+  const label = encodeURIComponent(`${appName}:${admin.email}`);
+  return res.json({ success: true, secret, uri: `otpauth://totp/${label}?secret=${secret}&issuer=${encodeURIComponent(appName)}` });
+}));
+
+authRouter.post('/2fa/enable', ...adminAction(async (req, res, admin) => {
+  const recoveryCodes = await enableTwoFactor(admin.id, String(req.body?.code || '').replace(/\s/g, ''));
+  if (!recoveryCodes) return res.status(400).json({ success: false, error: 'That code is not correct. Please try the newest code from your app.' });
+  return res.json({ success: true, recoveryCodes });
+}));
+
+authRouter.post('/2fa/disable', ...adminAction(async (req, res, admin) => {
+  if (!(await disableTwoFactor(admin.id, req.body?.code))) {
+    return res.status(400).json({ success: false, error: 'That code is not correct. Please try the newest code from your app.' });
+  }
+  return res.json({ success: true });
+}));
+
 export const usersRouter = express.Router();
 
 /**
@@ -343,15 +454,14 @@ usersRouter.post('/', async (req, res) => {
     const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
     const suppliedPass = String(req.body?.password || '').trim();
     // No password given: generate a temporary one (returned once to the admin), never a fixed default
-    const rawPass = suppliedPass || crypto.randomBytes(9).toString('base64url');
+    const rawPass = suppliedPass || createTemporaryPassword();
     const role = normalizeRole(req.body?.role);
 
     if (!cleanName || !cleanEmail) {
       return res.status(400).json({ success: false, error: 'Name and email are required.' });
     }
-    if (rawPass.length < 6) {
-      return res.status(400).json({ success: false, error: 'Password must be at least 6 characters.' });
-    }
+    const problem = passwordProblem(rawPass, await getSettings());
+    if (problem) return res.status(400).json({ success: false, error: problem });
 
     const [existing] = await pool.query('SELECT id FROM app_users WHERE email = ? LIMIT 1', [cleanEmail]);
     if (existing.length > 0) {
@@ -399,16 +509,17 @@ usersRouter.patch('/:id', async (req, res) => {
     const nextEmail = req.body?.email !== undefined ? String(req.body.email).trim().toLowerCase() : existing.email;
     const nextRole = req.body?.role !== undefined ? normalizeRole(req.body.role) : existing.role;
     const nextStatus = req.body?.status === 'Inactive' ? 'Inactive' : (req.body?.status === 'Active' ? 'Active' : existing.status);
-    let nextPassHash = existing.password_hash;
-    if (req.body?.password && String(req.body.password).trim().length >= 6) {
-      nextPassHash = hashPassword(String(req.body.password).trim());
-    }
+    const nextPassword = String(req.body?.password || '').trim();
+    const problem = nextPassword && passwordProblem(nextPassword, await getSettings());
+    if (problem) return res.status(400).json({ success: false, error: problem });
+    const nextPassHash = nextPassword ? hashPassword(nextPassword) : existing.password_hash;
     const nextAvatar = nextName.split(' ').map((n) => n[0]).join('').slice(0, 2).toUpperCase();
 
     await pool.query(
       'UPDATE app_users SET name = ?, email = ?, role = ?, status = ?, avatar = ?, password_hash = ? WHERE id = ?',
       [nextName, nextEmail, nextRole, nextStatus, nextAvatar, nextPassHash, id]
     );
+    if (nextPassword) await recordPasswordChange(id);
 
     const [[updated]] = await pool.query(
       'SELECT id, name, email, role, status, avatar, last_login, created_at FROM app_users WHERE id = ?',
@@ -434,6 +545,7 @@ usersRouter.delete('/:id', async (req, res) => {
     if (result.affectedRows === 0) {
       return res.status(404).json({ success: false, error: 'User not found.' });
     }
+    await forgetAdminSecurity(req.params.id);
     return res.json({ success: true, deletedId: req.params.id });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });
@@ -454,13 +566,11 @@ usersRouter.post('/:id/reset-password', async (req, res) => {
     }
 
     const supplied = req.body?.newPassword !== undefined ? String(req.body.newPassword).trim() : '';
-    if (supplied && supplied.length < 6) {
-      return res.status(400).json({ success: false, error: 'Password must be at least 6 characters.' });
-    }
-    const temporaryPassword = supplied || crypto.randomBytes(9).toString('base64url');
-    const nextHash = hashPassword(temporaryPassword);
+    const problem = supplied && passwordProblem(supplied, await getSettings());
+    if (problem) return res.status(400).json({ success: false, error: problem });
+    const temporaryPassword = supplied || createTemporaryPassword();
 
-    await pool.query('UPDATE app_users SET password_hash = ? WHERE id = ?', [nextHash, id]);
+    await savePassword(id, temporaryPassword);
     return res.json({
       success: true,
       message: supplied ? 'Password updated.' : 'Temporary password generated.',

@@ -8,6 +8,8 @@ import {
   recordRealFailedAttempt,
   resetRealRateLimitIfUnlocked,
 } from '../middleware/realRateLimitMiddleware.js';
+import { isTwoFactorOnForEmail } from '../services/adminSecurityService.js';
+import { recordActivityInBackground } from '../services/activityService.js';
 import { getValidatedJwtSecret, hashPassword, signJwt, verifyPassword } from '../utils/realAuthUtils.js';
 
 const router = express.Router();
@@ -61,6 +63,7 @@ router.post('/register', async (req, res) => {
        VALUES (?, ?, ?, 'user', 'local')`,
       [cleanName, cleanEmail, passwordHash]
     );
+    recordActivityInBackground({ action: 'New User Registered', target: `${cleanName} (${cleanEmail})`, category: 'User Registration' });
 
     const expiresInSeconds = Number(process.env.REAL_AUTH_JWT_EXPIRES_SECONDS) || 7200;
     const user = {
@@ -189,6 +192,21 @@ router.post('/login', async (req, res) => {
       success: false,
       error: 'Authentication service temporarily unavailable.',
     });
+  }
+
+  // This page has no field for the second step, so it must not be a way around it
+  if (authenticatedUser.role === 'admin') {
+    try {
+      if (await isTwoFactorOnForEmail(authenticatedUser.email)) {
+        return res.status(403).json({
+          success: false,
+          error: 'This account uses an authenticator app. Please use the main sign-in page.',
+        });
+      }
+    } catch (err) {
+      console.error('[RealAuth] Two-factor check failed:', err.message);
+      return res.status(503).json({ success: false, error: 'Authentication service temporarily unavailable.' });
+    }
   }
 
   const expiresInSeconds = Number(process.env.REAL_AUTH_JWT_EXPIRES_SECONDS) || 7200;
@@ -327,6 +345,7 @@ router.post('/google', async (req, res) => {
         [name, email, googleSub]
       );
       userId = insertRes.insertId;
+      recordActivityInBackground({ action: 'New User Registered', target: `${name} (${email})`, category: 'User Registration' });
     }
 
     const expiresInSeconds = Number(process.env.REAL_AUTH_JWT_EXPIRES_SECONDS) || 7200;

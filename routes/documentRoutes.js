@@ -1,4 +1,5 @@
 import express from 'express';
+import crypto from 'node:crypto';
 import { pool } from '../config/db.js';
 import multer from 'multer';
 import path from 'path';
@@ -13,12 +14,14 @@ import {
   reprocessAllDocuments,
   updateDocumentMetadata,
   replaceDocumentFile,
+  rollbackDocument,
   deleteDocumentById,
   getDocumentChunksAndCards,
   getDocumentFileLocation,
   VALID_APPROVAL_STATUSES,
 } from '../services/documentStore.js';
-import { summarizeHealthCards } from '../services/healthCardsService.js';
+import { hindiCards, summarizeHealthCards } from '../services/healthCardsService.js';
+import { getSettings } from '../services/settingsService.js';
 import { storeOriginalFile, readStoredFile } from '../services/storageService.js';
 import { requireAdminAccess } from '../middleware/realAuthMiddleware.js';
 
@@ -58,6 +61,18 @@ const upload = multer({
   },
 });
 
+/** Applies the upload limit an admin chose in Settings (multer only knows the fixed 50 MB cap). */
+async function enforceUploadLimit(req, res, next) {
+  try {
+    const { maxFileSizeMB } = (await getSettings()).systemLimits;
+    if (!req.file || req.file.size <= maxFileSizeMB * 1024 * 1024) return next();
+    await fs.promises.unlink(req.file.path);
+    return res.status(413).json({ success: false, error: `The file is larger than the ${maxFileSizeMB} MB limit set in Settings.` });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+}
+
 async function extractDocumentContent(filePath, fileName) {
   const ext = path.extname(fileName).toLowerCase();
   if (ext === '.pdf') {
@@ -82,7 +97,7 @@ async function extractDocumentContent(filePath, fileName) {
  * POST /api/documents/upload
  * Uploads document, extracts text using pdf-parse, chunks it, and saves to global_db
  */
-router.post('/upload', upload.single('file'), async (req, res) => {
+router.post('/upload', upload.single('file'), enforceUploadLimit, async (req, res) => {
   try {
     if (!req.file) {
       return res.status(400).json({ success: false, error: 'No file uploaded.' });
@@ -346,7 +361,7 @@ router.patch('/:id', async (req, res) => {
  * POST /api/documents/:id/replace-file
  * Replace the source file for an existing document, re-extract text, and rebuild chunks
  */
-router.post('/:id/replace-file', upload.single('file'), async (req, res) => {
+router.post('/:id/replace-file', upload.single('file'), enforceUploadLimit, async (req, res) => {
   try {
     if (!req.file) {
       return res.status(400).json({ success: false, error: 'No replacement file uploaded.' });
@@ -382,6 +397,7 @@ router.post('/:id/replace-file', upload.single('file'), async (req, res) => {
       chunksCount: chunks.length,
       storageProvider: storedFile.provider,
       storageKey: storedFile.storageKey,
+      changedBy: req.realUser?.email || 'admin',
     });
 
     if (!updated) {
@@ -497,6 +513,14 @@ router.patch('/:id/language-approval', async (req, res) => {
   const col = `${lang}_approved`;
   const val = action === 'approve' ? 1 : 0;
   try {
+    // English is the document itself. Any other language needs a translation to approve.
+    if (val && lang !== 'en') {
+      const [[doc]] = await pool.query('SELECT extracted_text FROM documents WHERE id = ?', [req.params.id]);
+      if (!doc) return res.status(404).json({ success: false, error: 'Document not found.' });
+      if (lang !== 'hi' || hindiCards(doc.extracted_text).translated.length === 0) {
+        return res.status(409).json({ success: false, error: 'There is no translation in this language to approve yet.' });
+      }
+    }
     const [result] = await pool.query(
       `UPDATE documents SET ${col} = ?, reviewer_name = ?, last_reviewed_at = NOW() WHERE id = ?`,
       [val, reviewer, req.params.id]
@@ -504,11 +528,52 @@ router.patch('/:id/language-approval', async (req, res) => {
     if (result.affectedRows === 0) {
       return res.status(404).json({ success: false, error: 'Document not found.' });
     }
+    await pool.query(
+      `INSERT INTO document_language_approvals
+         (id, document_id, language_code, translation_status, approved_content_version, reviewer_name, reviewed_at, rejection_reason)
+       SELECT ?, id, ?, ?, content_version, ?, NOW(), ? FROM documents WHERE id = ?
+       ON DUPLICATE KEY UPDATE translation_status = VALUES(translation_status), approved_content_version = VALUES(approved_content_version),
+         reviewer_name = VALUES(reviewer_name), reviewed_at = VALUES(reviewed_at), rejection_reason = VALUES(rejection_reason)`,
+      [`lang-${crypto.randomUUID()}`, lang, val ? 'approved' : 'rejected', reviewer, reason || null, req.params.id]
+    );
     return res.json({ success: true, id: req.params.id, language: lang, approved: Boolean(val), reviewer });
   } catch (error) {
-    if (error.code === 'ER_BAD_FIELD_ERROR') {
+    if (error.code === 'ER_BAD_FIELD_ERROR' || error.code === 'ER_NO_SUCH_TABLE') {
       return res.status(503).json({ success: false, error: 'governance_migration_pending' });
     }
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+/**
+ * GET /api/documents/translations
+ * How many question cards of each document exist in Hindi, and the last rejection reason.
+ */
+router.get('/translations', async (_req, res) => {
+  try {
+    const [docs] = await pool.query("SELECT id, extracted_text FROM documents WHERE extracted_text LIKE '%Patient question%'");
+    const [rejected] = await pool.query(
+      "SELECT document_id, rejection_reason FROM document_language_approvals WHERE language_code = 'hi' AND translation_status = 'rejected'"
+    );
+    const reasons = new Map(rejected.map((r) => [r.document_id, r.rejection_reason]));
+    const translations = Object.fromEntries(docs.map((doc) => {
+      const { total, translated } = hindiCards(doc.extracted_text);
+      return [doc.id, { cards: total, hindi: translated.length, rejectionReason: reasons.get(doc.id) || null }];
+    }));
+    return res.json({ success: true, translations });
+  } catch (error) {
+    if (error.code === 'ER_NO_SUCH_TABLE') return res.status(503).json({ success: false, error: 'governance_migration_pending' });
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+/** GET /api/documents/:id/translations/hi: the Hindi text itself, to read before approving. */
+router.get('/:id/translations/hi', async (req, res) => {
+  try {
+    const [[doc]] = await pool.query('SELECT extracted_text FROM documents WHERE id = ?', [req.params.id]);
+    if (!doc) return res.status(404).json({ success: false, error: 'Document not found.' });
+    return res.json({ success: true, cards: hindiCards(doc.extracted_text).translated });
+  } catch (error) {
     return res.status(500).json({ success: false, error: error.message });
   }
 });
@@ -520,59 +585,56 @@ router.patch('/:id/language-approval', async (req, res) => {
 router.get('/:id/versions', async (req, res) => {
   try {
     const [rows] = await pool.query(
-      'SELECT id, document_id, version_number, created_by, rollback_from_version, created_at FROM document_versions WHERE document_id = ? ORDER BY created_at DESC',
+      `SELECT id, document_id, version_number, file_name, created_by, rollback_from_version, created_at
+       FROM document_versions WHERE document_id = ? ORDER BY CAST(version_number AS UNSIGNED) DESC, created_at DESC`,
       [req.params.id]
     );
     return res.json({ success: true, versions: rows });
   } catch (error) {
-    if (error.code === 'ER_NO_SUCH_TABLE') {
+    if (error.code === 'ER_NO_SUCH_TABLE' || error.code === 'ER_BAD_FIELD_ERROR') {
       return res.status(503).json({ success: false, error: 'governance_migration_pending' });
     }
     return res.status(500).json({ success: false, error: error.message });
   }
 });
 
+/** GET /api/documents/:id/versions/:versionId: the full text of one version. */
+router.get('/:id/versions/:versionId', async (req, res) => {
+  try {
+    const [[version]] = await pool.query(
+      'SELECT content_snapshot FROM document_versions WHERE id = ? AND document_id = ? LIMIT 1',
+      [req.params.versionId, req.params.id]
+    );
+    if (!version) return res.status(404).json({ success: false, error: 'Version not found.' });
+    return res.json({ success: true, text: version.content_snapshot || '' });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
 /**
  * POST /api/documents/:id/rollback
- * Restores a previous version as a new version and invalidates language approvals.
+ * Brings back the text and file of an older version as a new version. The document waits for
+ * approval again, and so does every language.
  */
 router.post('/:id/rollback', async (req, res) => {
   const { targetVersionId, confirm } = req.body || {};
   if (confirm !== true || !targetVersionId) {
     return res.status(400).json({ success: false, error: 'targetVersionId and confirm: true are required.' });
   }
-  const actor = req.realUser?.email || req.adminUser?.email || 'admin';
-  const conn = await pool.getConnection();
   try {
-    await conn.beginTransaction();
-    const [vRows] = await conn.query(
-      'SELECT version_number, content_snapshot FROM document_versions WHERE id = ? AND document_id = ? LIMIT 1',
-      [targetVersionId, req.params.id]
-    );
-    if (vRows.length === 0) {
-      await conn.rollback();
-      return res.status(404).json({ success: false, error: 'Target version not found.' });
-    }
-    const newVerId = `ver-${Date.now().toString(36)}`;
-    const newVerNum = `${vRows[0].version_number}-rb`;
-    await conn.query(
-      'INSERT INTO document_versions (id, document_id, version_number, content_snapshot, created_by, rollback_from_version) VALUES (?, ?, ?, ?, ?, ?)',
-      [newVerId, req.params.id, newVerNum, vRows[0].content_snapshot, actor, vRows[0].version_number]
-    );
-    await conn.query(
-      'UPDATE documents SET content_version = ?, en_approved = 0, hi_approved = 0, mr_approved = 0 WHERE id = ?',
-      [newVerNum, req.params.id]
-    );
-    await conn.commit();
-    return res.json({ success: true, newVersionId: newVerId, versionNumber: newVerNum, approvalsReset: true });
+    const document = await rollbackDocument({
+      id: req.params.id,
+      versionId: targetVersionId,
+      changedBy: req.realUser?.email || 'admin',
+    });
+    if (!document) return res.status(404).json({ success: false, error: 'Target version not found.' });
+    return res.json({ success: true, document, versionNumber: document.versionNumber, approvalsReset: true });
   } catch (error) {
-    await conn.rollback().catch(() => {});
     if (error.code === 'ER_NO_SUCH_TABLE' || error.code === 'ER_BAD_FIELD_ERROR') {
       return res.status(503).json({ success: false, error: 'governance_migration_pending' });
     }
     return res.status(500).json({ success: false, error: error.message });
-  } finally {
-    conn.release();
   }
 });
 

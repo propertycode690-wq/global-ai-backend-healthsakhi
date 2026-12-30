@@ -127,6 +127,7 @@ export function parseClinicalCards(rawText, options = {}) {
     documentId = null,
     category: defaultCategory = null,
     pageNumber: defaultPageNumber = null,
+    chunking = {},
   } = options;
 
   const warnings = [];
@@ -268,7 +269,7 @@ export function parseClinicalCards(rawText, options = {}) {
     (tabularBlocks.length === 0 ? preambleLines.join('\n').trim() : '');
   if (preambleText.length > 0) {
     const isLargeOrMultiPage =
-      (rawBlocks.length === 0 && tabularBlocks.length === 0 && (preambleText.length > 1800 || effectivePreambleBuckets.length > 1)) ||
+      (rawBlocks.length === 0 && tabularBlocks.length === 0 && (preambleText.length > (chunking.chunkSize ?? 1800) || effectivePreambleBuckets.length > 1)) ||
       preambleText.length > 12000;
     if (!isLargeOrMultiPage) {
       const firstPage = effectivePreambleBuckets.find((b) => b.pageNumber !== null)?.pageNumber ?? currentPage;
@@ -294,7 +295,7 @@ export function parseClinicalCards(rawText, options = {}) {
         missingFields: [],
       });
     } else {
-      const pagedSlices = chunkTextWithPages(effectivePreambleBuckets, preambleText);
+      const pagedSlices = chunkTextWithPages(effectivePreambleBuckets, preambleText, chunking);
       for (const slice of pagedSlices) {
         const idxNow = chunkIndex++;
         chunks.push({

@@ -128,6 +128,8 @@ test('Approval workflow: PATCH /api/documents/:id/approval approves valid doc an
 
 test('saveDocument persists clinical_cards + document_chunks idempotently on repeated ingestion', async () => {
   const origGetConn = pool.getConnection.bind(pool);
+  const origQuery = pool.query.bind(pool);
+  pool.query = async () => [[]]; // no saved admin settings
   const chunksMap = new Map();
   const cardsMap = new Map();
 
@@ -194,6 +196,7 @@ Population: Newborn
     assert.equal(savedCard[2], 'CARD-001');
     assert.equal(savedCard[9], 1); // page_start
   } finally {
+    pool.query = origQuery;
     pool.getConnection = origGetConn;
   }
 });
